@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="820" viewBox="0 0 1280 820">
+  <rect width="1280" height="820" fill="#ffffff"/>
+
+  <rect x="40" y="24" width="340" height="72" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="2"/>
+  <text x="210" y="68" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="22" fill="#1e1b4b">NFS create and close</text>
+
+  <line x1="210" y1="96" x2="210" y2="168" stroke="#334155" stroke-width="2"/>
+  <polygon points="204,168 210,182 216,168" fill="#334155"/>
+  <text x="224" y="140" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#334155">new file</text>
+
+  <rect x="40" y="190" width="340" height="110" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="2"/>
+  <text x="210" y="236" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="26" fill="#1e1b4b">Performance</text>
+  <text x="210" y="268" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#3730a3">hot, NVMe, hot_pool</text>
+
+  <rect x="470" y="190" width="340" height="110" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="2"/>
+  <text x="640" y="236" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="26" fill="#1e1b4b">Capacity</text>
+  <text x="640" y="268" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#3730a3">warm, disk, cold_pool</text>
+
+  <rect x="900" y="190" width="340" height="110" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="2"/>
+  <text x="1070" y="236" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="26" fill="#1e1b4b">Archive</text>
+  <text x="1070" y="268" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#3730a3">cold, tape, XRootD</text>
+
+  <line x1="380" y1="224" x2="452" y2="224" stroke="#334155" stroke-width="2"/>
+  <polygon points="452,218 466,224 452,230" fill="#334155"/>
+  <text x="423" y="214" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#1e1b4b">demote</text>
+
+  <line x1="466" y1="266" x2="394" y2="266" stroke="#334155" stroke-width="2"/>
+  <polygon points="394,260 380,266 394,272" fill="#334155"/>
+  <text x="423" y="288" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#1e1b4b">promote</text>
+
+  <line x1="810" y1="224" x2="882" y2="224" stroke="#334155" stroke-width="2"/>
+  <polygon points="882,218 896,224 882,230" fill="#334155"/>
+  <text x="853" y="214" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#1e1b4b">archive</text>
+
+  <line x1="896" y1="266" x2="824" y2="266" stroke="#334155" stroke-width="2"/>
+  <polygon points="824,260 810,266 824,272" fill="#334155"/>
+  <text x="853" y="288" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#1e1b4b">recall</text>
+
+  <line x1="120" y1="300" x2="120" y2="360" stroke="#334155" stroke-width="2"/>
+  <line x1="120" y1="360" x2="980" y2="360" stroke="#334155" stroke-width="2"/>
+  <line x1="980" y1="360" x2="980" y2="318" stroke="#334155" stroke-width="2"/>
+  <polygon points="974,318 980,304 986,318" fill="#334155"/>
+  <text x="550" y="350" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#1e1b4b">archive, direct from performance</text>
+
+  <line x1="1160" y1="300" x2="1160" y2="430" stroke="#334155" stroke-width="2"/>
+  <line x1="1160" y1="430" x2="300" y2="430" stroke="#334155" stroke-width="2"/>
+  <line x1="300" y1="430" x2="300" y2="318" stroke="#334155" stroke-width="2"/>
+  <polygon points="294,318 300,304 306,318" fill="#334155"/>
+  <text x="730" y="422" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="#1e1b4b">recall, direct to performance</text>
+
+  <text x="40" y="500" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#1e1b4b">What injects the file</text>
+  <text x="40" y="538" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1e1b4b">Demote: close probe, offline scan, fullness, enqueue, or migrate -to capacity</text>
+  <text x="40" y="570" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1e1b4b">Promote: offline reconcile, or migrate -to performance</text>
+  <text x="40" y="602" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1e1b4b">Archive: user.cephfs.tier.archive, policy.archive, or migrate -to archive</text>
+  <text x="40" y="634" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1e1b4b">Recall to performance: user.cephfs.tier.recall set to performance, or migrate -to performance</text>
+  <text x="40" y="666" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1e1b4b">Recall to capacity: user.cephfs.tier.recall set to capacity, or migrate -to capacity</text>
+  <text x="40" y="710" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#1e1b4b">A new file is created on performance. Archive seals it: ontape owner, mode 000, no ACL.</text>
+</svg>
