@@ -118,6 +118,9 @@ func (a *Agent) noteBackup(kind string, n int64) {
 
 // Run heartbeats, consumes probe candidates, and migrates until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
+	if err := a.fs.EnsureNoBackup(filepath.Join(a.cfg.Mount, ".tiering")); err != nil {
+		return err
+	}
 	if err := a.fs.EnsureCold(a.cfg.TempDir, a.cfg.HoldDir, a.cfg.ColdPool); err != nil {
 		return err
 	}

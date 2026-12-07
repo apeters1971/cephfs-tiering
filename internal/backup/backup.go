@@ -169,6 +169,22 @@ type Runner interface {
 	Run(ctx context.Context, argv []string) error
 }
 
+// MarkNoBackup creates dir and an empty .nobackup file at its top level.
+// HPACK then skips that directory when a walk reaches it.
+func MarkNoBackup(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".nobackup"), os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 // Execute runs the next full, incremental, or merge for st and returns the
 // updated record plus local archive names that are no longer referenced.
 // The caller persists the record before deleting those directories.

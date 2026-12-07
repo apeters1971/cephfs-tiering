@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -116,6 +117,17 @@ func (OS) EnsureCold(tempDir, holdDir, pool string) error {
 		return errors.New("cold pool is required")
 	}
 	return setDirLayout(tempDir, pool)
+}
+
+func (OS) EnsureNoBackup(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".nobackup"), os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func (OS) SetXattr(path, name, val string) error {

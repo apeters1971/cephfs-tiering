@@ -135,6 +135,20 @@ func TestExecuteFullThenIncrementalThenMerge(t *testing.T) {
 	}
 }
 
+func TestMarkNoBackupWritesTheTopLevelMarker(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "backup")
+	if err := MarkNoBackup(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".nobackup")); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkNoBackup(root); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTreeZipKeepsTheUserPrefix(t *testing.T) {
 	got := TreeZip("root://eos:1094//tape/hpack/", "cern/home/a/alice")
 	want := "root://eos:1094//tape/hpack/cern/home/a/alice"

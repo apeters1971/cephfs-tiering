@@ -60,6 +60,9 @@ type Ops interface {
 	SyncDir(path string) error
 	SameVolume(path, dir string) (bool, error)
 	EnsureCold(tempDir, holdDir, pool string) error
+	// EnsureNoBackup creates dir and an empty .nobackup file inside it.
+	// HPACK skips a directory that contains that marker.
+	EnsureNoBackup(dir string) error
 	ListDir(path string) ([]string, error)
 	// Xattr reads one extended attribute. CephFS directories expose
 	// ceph.dir.rctime here. A missing attribute returns an error.

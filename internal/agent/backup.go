@@ -38,6 +38,10 @@ func (a *Agent) backupPass(ctx context.Context) {
 		return
 	}
 	defer a.backupBusy.Store(false)
+	if err := backup.MarkNoBackup(a.cfg.Backup.ArchiveDir); err != nil {
+		a.log.Error("backup marker", "err", err)
+		return
+	}
 	a.refreshRate(ctx)
 	trees, err := backup.Trees(a.fs, a.cfg.Mount, a.cfg.Backup.Level)
 	if err != nil {

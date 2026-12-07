@@ -107,6 +107,22 @@ func (m *Mem) EnsureCold(tempDir, holdDir, pool string) error {
 	return nil
 }
 
+func (m *Mem) EnsureNoBackup(dir string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.nodes[dir]; !ok {
+		m.nodes[dir] = m.dir("")
+	}
+	marker := dir + "/.nobackup"
+	if _, ok := m.nodes[marker]; ok {
+		return nil
+	}
+	ino := &inode{id: m.next, dev: 1, nlink: 1, mode: 0o600}
+	m.next++
+	m.nodes[marker] = ino
+	return nil
+}
+
 func (m *Mem) dir(pool string) *inode {
 	id := m.next
 	m.next++
