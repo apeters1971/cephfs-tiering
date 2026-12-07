@@ -10,19 +10,26 @@ A new file is created on the performance pool. It moves to capacity while it is 
 
 ```mermaid
 flowchart TB
-  nfs["New file on the gateway<br/>NFS create, then close"] --> perf
-
-  perf["Performance · hot<br/>NVMe · hot_pool"]
-  cap["Capacity · warm<br/>disk · cold_pool"]
-  arch["Archive · cold<br/>tape · XRootD"]
-
-  perf -->|"Demote<br/>close probe · offline scan · fullness<br/>enqueue · migrate -to capacity"| cap
-  cap -->|"Promote<br/>offline reconcile<br/>migrate -to performance"| perf
-  perf -->|"Archive<br/>user.cephfs.tier.archive<br/>policy.archive · migrate -to archive"| arch
-  cap -->|"Archive<br/>user.cephfs.tier.archive<br/>policy.archive · migrate -to archive"| arch
-  arch -->|"Recall<br/>user.cephfs.tier.recall=performance<br/>migrate -to performance"| perf
-  arch -->|"Recall<br/>user.cephfs.tier.recall=capacity<br/>migrate -to capacity"| cap
+  nfs[NFS create and close] --> perf
+  perf[Performance / hot / hot_pool]
+  cap[Capacity / warm / cold_pool]
+  arch[Archive / cold / XRootD]
+  perf -->|demote| cap
+  cap -->|promote| perf
+  perf -->|archive| arch
+  cap -->|archive| arch
+  arch -->|recall| perf
+  arch -->|recall| cap
 ```
+
+| Move | What injects the file |
+| --- | --- |
+| Into performance | A new file is created here through NFS. |
+| Performance to capacity | Close probe, offline scan, fullness, `enqueue`, or `migrate -to capacity`. |
+| Capacity to performance | Offline reconcile, or `migrate -to performance`. |
+| Performance or capacity to archive | `user.cephfs.tier.archive`, `policy.archive`, or `migrate -to archive`. |
+| Archive to performance | `user.cephfs.tier.recall` set to `performance`, or `migrate -to performance`. |
+| Archive to capacity | `user.cephfs.tier.recall` set to `capacity`, or `migrate -to capacity`. |
 
 The online close path only demotes. Fullness only demotes. Reconcile is what moves a file from capacity back to performance when the offline policy says it belongs there. An archived file is owned by `archive.uid`:`archive.gid` with mode `000` and no ACL, so clients get `EACCES` until a recall.
 
