@@ -18,7 +18,13 @@ jobs:
   rpm:
     name: RPM (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    container: rockylinux:9
+    container:
+      image: rockylinux:9
+      # This image ships no PATH. Docker inserts one for the first step, but
+      # after setup-go writes GITHUB_PATH the runner rebuilds PATH from the
+      # image config and can no longer find sh.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     strategy:
       fail-fast: false
       matrix:
