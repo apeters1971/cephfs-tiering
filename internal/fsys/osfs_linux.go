@@ -1,0 +1,53 @@
+//go:build linux
+
+package fsys
+
+import (
+	"fmt"
+	"os"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// FS_IMMUTABLE_FL from linux/fs.h. The ioctl numbers come from x/sys and
+// already encode the size of a C long for this architecture.
+const fsImmutable = 0x10
+
+func (OS) SetImmutable(path string, on bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	flags, err := unix.IoctlGetInt(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+	if err != nil {
+		return fmt.Errorf("get inode flags: %w", err)
+	}
+	if on {
+		flags |= fsImmutable
+	} else {
+		flags &^= fsImmutable
+	}
+	// FS_IOC_SETFLAGS takes a pointer to a long. Go's int matches that on Linux.
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(f.Fd()), uintptr(unix.FS_IOC_SETFLAGS), uintptr(unsafe.Pointer(&flags)))
+	if errno != 0 {
+		return fmt.Errorf("set inode flags: %w", errno)
+	}
+	return nil
+}
+
+func setFileLayout(path, pool string) error {
+	return setxattr(path, "ceph.file.layout.pool", pool)
+}
+
+func setDirLayout(dir, pool string) error {
+	if err := setxattr(dir, "ceph.dir.layout.pool", pool); err != nil {
+		return fmt.Errorf("set cold pool layout on %s: %w", dir, err)
+	}
+	return nil
+}
+
+func setxattr(path, name, value string) error {
+	return unix.Setxattr(path, name, []byte(value), 0)
+}

@@ -1,0 +1,51 @@
+// Package fsys is the filesystem surface the migrator needs.
+// The memory implementation is what tests drive. The OS implementation talks
+// to a CephFS mount on a gateway.
+package fsys
+
+import (
+	"errors"
+	"io"
+	"os"
+	"time"
+)
+
+var (
+	ErrBusy      = errors.New("file is busy")
+	ErrImmutable = errors.New("file is immutable")
+	ErrLayout    = errors.New("cold pool layout was not set before write")
+)
+
+// Info is the subset of stat the migrator compares across the swap.
+type Info struct {
+	Size    int64
+	ModTime time.Time
+	Inode   uint64
+	Dev     uint64
+	Mode    os.FileMode
+}
+
+// File is a temp file on the cold tier.
+type File interface {
+	io.WriteCloser
+	Sync() error
+	Name() string
+}
+
+// Ops is the filesystem.
+type Ops interface {
+	Stat(path string) (Info, error)
+	Open(path string) (io.ReadCloser, error)
+	Create(path string) (File, error)
+	OpenWrite(path string) (File, error)
+	SetLayoutPool(path, pool string) error
+	Link(oldpath, newpath string) error
+	Rename(oldpath, newpath string) error
+	Remove(path string) error
+	SetImmutable(path string, on bool) error
+	Lock(path string) (unlock func() error, err error)
+	SyncDir(path string) error
+	SameVolume(path, dir string) (bool, error)
+	EnsureCold(tempDir, holdDir, pool string) error
+	ListDir(path string) ([]string, error)
+}

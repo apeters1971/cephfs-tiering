@@ -1,0 +1,591 @@
+// Package agent claims closed files and migrates them within this gateway's
+// share of the cluster rate.
+package agent
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/fsys"
+	"cephfs-tiering/internal/membership"
+	"cephfs-tiering/internal/migrate"
+	"cephfs-tiering/internal/probe"
+	"cephfs-tiering/internal/rate"
+	"cephfs-tiering/internal/record"
+	"cephfs-tiering/internal/store"
+)
+
+const (
+	heartbeatEvery = 2 * time.Second
+	memberTTL      = 6 * time.Second
+	launchEvery    = 500 * time.Millisecond
+)
+
+// Agent is one gateway's migrator.
+type Agent struct {
+	id    string
+	cfg   config.Config
+	store store.Store
+	fs    fsys.Ops
+	probe probe.Probe
+	nc    *nats.Conn
+	lim   *rate.Limiter
+	log   *slog.Logger
+
+	mu      sync.Mutex
+	pending []string
+	queued  map[string]bool
+	live    []string
+
+	active  atomic.Int32
+	wg      sync.WaitGroup
+	lastBps int64
+	lastFps int64
+}
+
+func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats.Conn, log *slog.Logger) *Agent {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Agent{
+		id:     cfg.NodeID,
+		cfg:    cfg,
+		store:  st,
+		fs:     fs,
+		probe:  p,
+		nc:     nc,
+		lim:    rate.NewLimiter(0, 0),
+		log:    log,
+		queued: make(map[string]bool),
+	}
+}
+
+// Run heartbeats, consumes probe candidates, and migrates until ctx is cancelled.
+func (a *Agent) Run(ctx context.Context) error {
+	if err := a.fs.EnsureCold(a.cfg.TempDir, a.cfg.HoldDir, a.cfg.ColdPool); err != nil {
+		return err
+	}
+	if a.nc != nil {
+		sub, err := a.nc.Subscribe("cephfs.tiering.open."+a.id, a.onOpenQuery)
+		if err != nil {
+			return err
+		}
+		defer sub.Unsubscribe()
+	}
+	if a.probe != nil {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.consume(ctx)
+		}()
+	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.heartbeats(ctx)
+	}()
+	tick := time.NewTicker(launchEvery)
+	defer tick.Stop()
+	n := 0
+	for {
+		select {
+		case <-ctx.Done():
+			a.wg.Wait()
+			return nil
+		case <-tick.C:
+			n++
+			if n%10 == 1 {
+				a.sweep(ctx)
+			}
+			a.launch(ctx)
+		}
+	}
+}
+
+func (a *Agent) consume(ctx context.Context) {
+	ch := make(chan probe.Candidate, 256)
+	go func() {
+		err := a.probe.Run(ctx, ch)
+		if err != nil && ctx.Err() == nil {
+			a.log.Error("probe stopped", "err", err)
+		}
+		close(ch)
+	}()
+	for c := range ch {
+		a.observe(ctx, c)
+	}
+}
+
+func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
+	if !under(a.cfg.Mount, c.Path) || under(filepath.Join(a.cfg.Mount, ".tiering"), c.Path) {
+		return
+	}
+	if a.cfg.MinSize > 0 && c.Size < a.cfg.MinSize {
+		return
+	}
+	key := record.FileKey(c.Dev, c.Inode)
+	now := time.Now().UnixNano()
+	rec := record.File{
+		Path: c.Path, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
+		State: record.StateHot, Tier: "hot", Seen: now,
+	}
+	buf, err := rec.Marshal()
+	if err != nil {
+		return
+	}
+	if _, err := a.store.Create(ctx, key, buf); err == nil {
+		a.enqueue(key)
+		return
+	} else if !errors.Is(err, store.ErrConflict) {
+		a.log.Warn("queue file", "path", c.Path, "err", err)
+		return
+	}
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		return
+	}
+	cur, err := record.Unmarshal(raw)
+	if err != nil {
+		return
+	}
+	switch cur.State {
+	case record.StateHot, record.StateError, record.StateSkipped:
+	default:
+		return
+	}
+	cur.Path = c.Path
+	cur.Size = c.Size
+	cur.Seen = now
+	cur.State = record.StateHot
+	cur.Tier = "hot"
+	cur.LastError = ""
+	buf, err = cur.Marshal()
+	if err != nil {
+		return
+	}
+	if _, err := a.store.CAS(ctx, key, buf, rev); err == nil {
+		a.enqueue(key)
+	}
+}
+
+func (a *Agent) launch(ctx context.Context) {
+	if a.probe != nil && a.probe.Degraded() {
+		return
+	}
+	a.refreshRate(ctx)
+	room := a.cfg.Gateway.MaxTasks - int(a.active.Load())
+	if room <= 0 {
+		return
+	}
+	keys := a.takePending(room * 4)
+	for _, key := range keys {
+		if int(a.active.Load()) >= a.cfg.Gateway.MaxTasks {
+			a.enqueue(key)
+			continue
+		}
+		rec, rev, ok := a.claim(ctx, key)
+		if !ok {
+			continue
+		}
+		a.active.Add(1)
+		a.wg.Add(1)
+		go func(key string, rec record.File, rev uint64) {
+			defer a.wg.Done()
+			defer a.active.Add(-1)
+			a.runClaimed(ctx, key, rec, rev)
+		}(key, rec, rev)
+	}
+}
+
+func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ uint64) {
+	if err := a.lim.WaitFile(ctx); err != nil {
+		a.release(ctx, key, rec, err)
+		return
+	}
+	out, _, err := migrate.Do(ctx, a.deps(key), rec, 0)
+	if err != nil {
+		a.log.Warn("migrate", "path", rec.Path, "err", err)
+		a.release(ctx, key, rec, err)
+		return
+	}
+	a.log.Info("migrated", "path", rec.Path, "bytes", out.Size, "inode", out.Inode)
+}
+
+func (a *Agent) deps(key string) migrate.Deps {
+	return migrate.Deps{
+		FS: a.fs, Store: a.store, Key: key, Limiter: a.lim,
+		ColdPool: a.cfg.ColdPool, TempDir: a.cfg.TempDir, HoldDir: a.cfg.HoldDir,
+		StableWindow: a.cfg.StableWindow.D(), StableTries: 3,
+		LeaseTTL: a.cfg.LockTTL.D(), MinSize: a.cfg.MinSize, NodeID: a.id,
+		Busy: a.fileBusy,
+	}
+}
+
+func (a *Agent) fileBusy(ctx context.Context, dev, ino uint64) bool {
+	if a.probe != nil && (a.probe.Degraded() || a.probe.IsOpen(dev, ino)) {
+		return true
+	}
+	return a.peersBusy(ctx, dev, ino)
+}
+
+func (a *Agent) release(ctx context.Context, key string, rec record.File, cause error) {
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		a.log.Warn("release", "key", key, "err", err)
+		return
+	}
+	cur, err := record.Unmarshal(raw)
+	if err != nil {
+		return
+	}
+	if cur.State == record.StateCold || (cur.Fence != "" && cur.Fence != rec.Fence) {
+		return
+	}
+	now := time.Now()
+	switch {
+	case errors.Is(cause, migrate.ErrSkip):
+		cur.State = record.StateSkipped
+		cur.LastError = cause.Error()
+	case migrate.Retryable(cause):
+		cur.State = record.StateHot
+		cur.Tier = "hot"
+		if errors.Is(cause, migrate.ErrUnstable) || errors.Is(cause, migrate.ErrRaced) {
+			cur.Attempts++
+		}
+		cur.NotBefore = now.Add(backoff(cur.Attempts, cause)).UnixNano()
+		cur.LastError = cause.Error()
+	default:
+		cur.Attempts++
+		cur.LastError = cause.Error()
+		if cur.Attempts >= a.cfg.MaxAttempts {
+			cur.State = record.StateError
+		} else {
+			cur.State = record.StateHot
+			cur.Tier = "hot"
+			cur.NotBefore = now.Add(backoff(cur.Attempts, cause)).UnixNano()
+		}
+	}
+	cur.Owner = ""
+	cur.Fence = ""
+	cur.LeaseUntil = 0
+	buf, err := cur.Marshal()
+	if err != nil {
+		return
+	}
+	if _, err := a.store.CAS(ctx, key, buf, rev); err != nil {
+		a.log.Warn("release cas", "key", key, "err", err)
+	}
+}
+
+func (a *Agent) claim(ctx context.Context, key string) (record.File, uint64, bool) {
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		return record.File{}, 0, false
+	}
+	rec, err := record.Unmarshal(raw)
+	if err != nil {
+		return record.File{}, 0, false
+	}
+	now := time.Now()
+	if !claimable(rec, now) {
+		return record.File{}, 0, false
+	}
+	var seen time.Time
+	if rec.Seen != 0 {
+		seen = time.Unix(0, rec.Seen)
+	}
+	if !preferred(a.id, a.liveIDs(), rec.Inode, seen, now, a.cfg.OrphanAfter.D()) {
+		return record.File{}, 0, false
+	}
+	if !seen.IsZero() && a.cfg.MinIdle.D() > 0 && now.Sub(seen) < a.cfg.MinIdle.D() {
+		return record.File{}, 0, false
+	}
+	if a.fileBusy(ctx, rec.Dev, rec.Inode) {
+		return record.File{}, 0, false
+	}
+	rec.State = record.StateClaimed
+	rec.Owner = a.id
+	rec.Fence = newFence()
+	rec.LeaseUntil = now.Add(a.cfg.LockTTL.D()).UnixNano()
+	buf, err := rec.Marshal()
+	if err != nil {
+		return record.File{}, 0, false
+	}
+	newRev, err := a.store.CAS(ctx, key, buf, rev)
+	if err != nil {
+		return record.File{}, 0, false
+	}
+	return rec, newRev, true
+}
+
+func (a *Agent) sweep(ctx context.Context) {
+	kvs, err := a.store.List(ctx, "file.")
+	if err != nil {
+		a.log.Warn("list files", "err", err)
+		return
+	}
+	now := time.Now().UnixNano()
+	for _, kv := range kvs {
+		rec, err := record.Unmarshal(kv.Value)
+		if err != nil {
+			continue
+		}
+		switch rec.State {
+		case record.StateClaimed, record.StateMigrating:
+			if rec.LeaseUntil >= now {
+				continue
+			}
+			next, err := migrate.Recover(a.fs, a.cfg.TempDir, a.cfg.HoldDir, rec)
+			if err != nil {
+				continue
+			}
+			buf, err := next.Marshal()
+			if err != nil {
+				continue
+			}
+			if _, err := a.store.CAS(ctx, kv.Key, buf, kv.Rev); err == nil && next.State == record.StateHot {
+				a.enqueue(kv.Key)
+			}
+		case record.StateCold:
+			if rec.Fence == "" {
+				continue
+			}
+			_ = a.fs.Remove(filepath.Join(a.cfg.HoldDir, rec.Fence+".hold"))
+			rec.Fence = ""
+			buf, err := rec.Marshal()
+			if err != nil {
+				continue
+			}
+			_, _ = a.store.CAS(ctx, kv.Key, buf, kv.Rev)
+		case record.StateHot:
+			a.enqueue(kv.Key)
+		}
+	}
+}
+
+func (a *Agent) heartbeats(ctx context.Context) {
+	a.writeBeat(ctx)
+	t := time.NewTicker(heartbeatEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.writeBeat(ctx)
+		}
+	}
+}
+
+func (a *Agent) writeBeat(ctx context.Context) {
+	buf, err := json.Marshal(a.beat(time.Now()))
+	if err != nil {
+		return
+	}
+	if _, err := a.store.Put(ctx, record.GatewayKey(a.id), buf); err != nil {
+		a.log.Warn("heartbeat", "err", err)
+	}
+}
+
+func (a *Agent) refreshRate(ctx context.Context) {
+	beats := a.loadBeats(ctx)
+	self := a.beat(time.Now())
+	found := false
+	for i := range beats {
+		if beats[i].ID == self.ID {
+			beats[i] = self
+			found = true
+		}
+	}
+	if !found {
+		beats = append(beats, self)
+	}
+	ids := make([]string, len(beats))
+	for i, b := range beats {
+		ids[i] = b.ID
+	}
+	a.mu.Lock()
+	a.live = ids
+	a.mu.Unlock()
+	bps, fps := rate.Effective(a.id, membership.Nodes(beats))
+	a.lim.Set(bps, fps)
+	if bps != a.lastBps || fps != a.lastFps {
+		a.log.Info("rate share", "bytes_per_sec", bps, "files_per_sec", fps, "gateways", len(beats))
+		a.lastBps, a.lastFps = bps, fps
+	}
+}
+
+func (a *Agent) loadBeats(ctx context.Context) []membership.Beat {
+	kvs, err := a.store.List(ctx, "gw.")
+	if err != nil {
+		return nil
+	}
+	var beats []membership.Beat
+	for _, kv := range kvs {
+		var b membership.Beat
+		if json.Unmarshal(kv.Value, &b) != nil {
+			continue
+		}
+		beats = append(beats, b)
+	}
+	return membership.Live(beats, time.Now(), memberTTL)
+}
+
+func (a *Agent) beat(now time.Time) membership.Beat {
+	a.mu.Lock()
+	queued := len(a.pending)
+	a.mu.Unlock()
+	demand := 0
+	if queued > 0 || a.active.Load() > 0 {
+		demand = 1
+	}
+	return membership.Beat{
+		ID:        a.id,
+		LocalBps:  a.cfg.Gateway.MaxBytesPerSec,
+		LocalFps:  a.cfg.Gateway.MaxFilesPerSec,
+		GlobalBps: a.cfg.Global.MaxBytesPerSec,
+		GlobalFps: a.cfg.Global.MaxFilesPerSec,
+		MaxTasks:  a.cfg.Gateway.MaxTasks,
+		Demand:    demand,
+		Active:    int(a.active.Load()),
+		At:        now.UnixNano(),
+	}
+}
+
+func (a *Agent) liveIDs() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.live...)
+}
+
+func (a *Agent) enqueue(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.queued[key] || len(a.pending) > 100000 {
+		return
+	}
+	a.queued[key] = true
+	a.pending = append(a.pending, key)
+}
+
+func (a *Agent) takePending(n int) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if n > len(a.pending) {
+		n = len(a.pending)
+	}
+	out := append([]string(nil), a.pending[:n]...)
+	a.pending = a.pending[n:]
+	for _, key := range out {
+		delete(a.queued, key)
+	}
+	return out
+}
+
+func (a *Agent) onOpenQuery(msg *nats.Msg) {
+	var dev, ino uint64
+	if _, err := fmt.Sscanf(string(msg.Data), "%d %d", &dev, &ino); err != nil {
+		_ = msg.Respond([]byte("1"))
+		return
+	}
+	if a.probe != nil && a.probe.IsOpen(dev, ino) {
+		_ = msg.Respond([]byte("1"))
+		return
+	}
+	_ = msg.Respond([]byte("0"))
+}
+
+func (a *Agent) peersBusy(ctx context.Context, dev, ino uint64) bool {
+	if a.nc == nil {
+		return false
+	}
+	payload := fmt.Sprintf("%d %d", dev, ino)
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		busy bool
+	)
+	for _, id := range a.liveIDs() {
+		if id == a.id {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer cancel()
+			msg, err := a.nc.RequestWithContext(cctx, "cephfs.tiering.open."+id, []byte(payload))
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || len(msg.Data) == 0 || msg.Data[0] != '0' {
+				busy = true
+			}
+		}(id)
+	}
+	wg.Wait()
+	return busy
+}
+
+func claimable(rec record.File, now time.Time) bool {
+	if rec.NotBefore > now.UnixNano() {
+		return false
+	}
+	return rec.State == record.StateHot || rec.State == ""
+}
+
+func preferred(self string, live []string, ino uint64, seen, now time.Time, orphan time.Duration) bool {
+	if len(live) == 0 {
+		return true
+	}
+	ids := append([]string(nil), live...)
+	sort.Strings(ids)
+	if ids[int(ino%uint64(len(ids)))] == self {
+		return true
+	}
+	return !seen.IsZero() && now.Sub(seen) >= orphan
+}
+
+func backoff(attempts int, err error) time.Duration {
+	if errors.Is(err, migrate.ErrBusy) || errors.Is(err, migrate.ErrOpen) || errors.Is(err, context.Canceled) {
+		return 2 * time.Second
+	}
+	d := time.Duration(attempts+1) * 10 * time.Second
+	if d > 5*time.Minute {
+		return 5 * time.Minute
+	}
+	if d < 2*time.Second {
+		return 2 * time.Second
+	}
+	return d
+}
+
+func newFence() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("f%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func under(root, path string) bool {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	if path == root {
+		return true
+	}
+	return strings.HasPrefix(path, root+string(filepath.Separator))
+}

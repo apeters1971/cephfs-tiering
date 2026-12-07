@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"cephfs-tiering/internal/agent"
+	"cephfs-tiering/internal/cluster"
+	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/fsys"
+	"cephfs-tiering/internal/membership"
+	"cephfs-tiering/internal/probe"
+	"cephfs-tiering/internal/probe/bpf"
+	"cephfs-tiering/internal/probe/fan"
+	"cephfs-tiering/internal/record"
+)
+
+const usageText = `cephfs-tiering runs on each gateway that exports CephFS over knfsd.
+
+The probe (eBPF fentry, or fanotify) records create/close events and writes
+candidates into a NATS JetStream KV clustered across the gateways. Each
+gateway then copies hot files into the cold pool and renames them into place.
+A hardlink of the original is kept across that rename so a write that lands
+in the gap is restored instead of discarded. Advisory locks are not used as
+the write barrier: knfsd does not take them for ordinary NFS writes.
+
+The global byte and file rates are split across the gateways that currently
+have work. A gateway that stops heartbeating loses its share on the next round.
+
+  cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
+  cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
+  cephfs-tiering enqueue -c /etc/cephfs-tiering/config.yaml /mnt/cephfs/path
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usageText)
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "run":
+		run(os.Args[2:])
+	case "status":
+		status(os.Args[2:])
+	case "enqueue":
+		enqueue(os.Args[2:])
+	case "help", "-h", "--help":
+		fmt.Fprint(os.Stdout, usageText)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usageText)
+		os.Exit(2)
+	}
+}
+
+func run(args []string) {
+	cfg := load(args)
+	log := slog.Default()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	running, err := cluster.Start(ctx, cluster.Options{
+		NodeID:    cfg.NodeID,
+		Listen:    cfg.NATS.Listen,
+		Port:      cfg.NATS.Port,
+		Name:      cfg.NATS.ClusterName,
+		Advertise: cfg.NATS.ClusterAdvertise,
+		Peers:     cfg.NATS.Peers,
+		StoreDir:  cfg.NATS.StoreDir,
+	})
+	if err != nil {
+		log.Error("nats", "err", err)
+		os.Exit(1)
+	}
+	defer running.Close()
+	log.Info("kv ready", "replicas", running.Replicas, "url", running.NC.ConnectedUrl())
+
+	p, err := openProbe(cfg)
+	if err != nil {
+		log.Error("probe", "err", err)
+		os.Exit(1)
+	}
+	if p != nil {
+		defer p.Close()
+	}
+	ag := agent.New(cfg, running.Store, fsys.NewOS(), p, running.NC, log)
+	if err := ag.Run(ctx); err != nil {
+		log.Error("agent", "err", err)
+		os.Exit(1)
+	}
+}
+
+func status(args []string) {
+	cfg := load(args)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect %s: %v\n", cfg.ClientURL(), err)
+		os.Exit(1)
+	}
+	defer nc.Close()
+	gws, err := st.List(ctx, "gw.")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gateways: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("gateways:")
+	now := time.Now()
+	for _, kv := range gws {
+		var beat membership.Beat
+		if json.Unmarshal(kv.Value, &beat) != nil || beat.ID == "" {
+			continue
+		}
+		age := now.Sub(time.Unix(0, beat.At)).Round(time.Millisecond)
+		fmt.Printf("  %s demand=%d active=%d age=%s\n", beat.ID, beat.Demand, beat.Active, age)
+	}
+	files, err := st.List(ctx, "file.")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "files: %v\n", err)
+		os.Exit(1)
+	}
+	counts := map[record.State]int{}
+	for _, kv := range files {
+		rec, err := record.Unmarshal(kv.Value)
+		if err != nil {
+			continue
+		}
+		counts[rec.State]++
+	}
+	fmt.Printf("files: hot=%d claimed=%d migrating=%d cold=%d skipped=%d error=%d\n",
+		counts[record.StateHot], counts[record.StateClaimed], counts[record.StateMigrating],
+		counts[record.StateCold], counts[record.StateSkipped], counts[record.StateError])
+}
+
+func enqueue(args []string) {
+	fs := flag.NewFlagSet("enqueue", flag.ExitOnError)
+	configPath := fs.String("c", "", "config file")
+	_ = fs.Parse(args)
+	if *configPath == "" || fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering enqueue -c config.yaml PATH")
+		os.Exit(2)
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	path := fs.Arg(0)
+	info, err := fsys.NewOS().Stat(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if !info.Mode.IsRegular() {
+		fmt.Fprintln(os.Stderr, "not a regular file")
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer nc.Close()
+	rec := record.File{
+		Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size,
+		MTime: info.ModTime.UnixNano(), State: record.StateHot, Tier: "hot",
+		Seen: time.Now().UnixNano(),
+	}
+	buf, err := rec.Marshal()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	key := record.FileKey(info.Dev, info.Inode)
+	if _, err := st.Create(ctx, key, buf); err != nil {
+		fmt.Fprintf(os.Stderr, "enqueue %s: %v\n", key, err)
+		os.Exit(1)
+	}
+	fmt.Printf("queued %s (%s)\n", path, key)
+}
+
+func load(args []string) config.Config {
+	fs := flag.NewFlagSet("cephfs-tiering", flag.ExitOnError)
+	path := fs.String("c", "", "config file")
+	_ = fs.Parse(args)
+	if *path == "" {
+		fmt.Fprintln(os.Stderr, "missing -c config.yaml")
+		os.Exit(2)
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	return cfg
+}
+
+func openProbe(cfg config.Config) (probe.Probe, error) {
+	onlyNew := !cfg.IncludeRewrites
+	switch cfg.Probe {
+	case "none":
+		return nil, nil
+	case "fanotify":
+		return fan.New(cfg.Mount, onlyNew)
+	case "ebpf":
+		return bpf.New(cfg.ProbeObject, cfg.Mount, onlyNew)
+	case "auto":
+		p, err := bpf.New(cfg.ProbeObject, cfg.Mount, onlyNew)
+		if err == nil {
+			slog.Info("probe", "kind", "ebpf", "object", cfg.ProbeObject)
+			return p, nil
+		}
+		slog.Warn("ebpf probe unavailable", "err", err)
+		fp, ferr := fan.New(cfg.Mount, onlyNew)
+		if ferr != nil {
+			return nil, fmt.Errorf("ebpf: %v; fanotify: %w", err, ferr)
+		}
+		slog.Info("probe", "kind", "fanotify")
+		return fp, nil
+	default:
+		return nil, fmt.Errorf("unknown probe %q", cfg.Probe)
+	}
+}

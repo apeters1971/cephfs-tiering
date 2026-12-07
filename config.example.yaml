@@ -1,0 +1,57 @@
+# One process per gateway that exports CephFS over knfsd.
+#
+# Probe events land in a NATS JetStream KV. With 3 or more peers the bucket
+# is replicated 3 ways; fewer peers run a single replica.
+#
+# Migration copies the file onto cold_pool, hardlinks the original aside,
+# freezes writers with the immutable flag, renames the temp file onto the
+# path, and renames the hardlink back if a write landed in that gap.
+#
+# gateway.* is this node's cap. global.* is split across live gateways that
+# have queued or active work, then clipped by the local cap. 0 is unlimited.
+# Every gateway should advertise the same global numbers; the smallest
+# non-zero value wins. A gateway that misses heartbeats (about 6s) drops out
+# and its share is given to the ones that remain.
+
+node_id: gw-1
+mount: /mnt/cephfs
+cold_pool: cephfs_data_cold
+temp_dir: /mnt/cephfs/.tiering/tmp
+hold_dir: /mnt/cephfs/.tiering/hold
+
+# auto tries the eBPF object and falls back to fanotify.
+# ebpf | fanotify | none
+probe: auto
+probe_object: /usr/local/lib/cephfs-tiering/probe.bpf.o
+
+# false: only files this process saw created. true: also rewrites.
+include_rewrites: false
+
+min_size: 1048576
+min_idle: 30s
+stable_window: 2s
+lock_ttl: 30s
+orphan_after: 15s
+max_attempts: 8
+
+gateway:
+  max_tasks: 2
+  max_bytes_per_sec: 104857600
+  max_files_per_sec: 20
+
+global:
+  max_bytes_per_sec: 209715200
+  max_files_per_sec: 40
+
+nats:
+  listen: 127.0.0.1
+  port: 4222
+  cluster_name: cephfs-tiering
+  # host:port the other gateways dial for THIS node's cluster route.
+  cluster_advertise: 10.0.0.1:6222
+  store_dir: /var/lib/cephfs-tiering/jetstream
+  # Every gateway, including this one, on the cluster (route) port.
+  peers:
+    - nats://10.0.0.1:6222
+    - nats://10.0.0.2:6222
+    - nats://10.0.0.3:6222

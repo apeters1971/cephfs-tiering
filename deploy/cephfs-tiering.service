@@ -1,0 +1,16 @@
+[Unit]
+Description=CephFS hot-to-cold tiering agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
+Restart=on-failure
+RestartSec=2
+# Root is required for fanotify or eBPF, the immutable flag, and CephFS layout xattrs.
+# CAP_SYS_ADMIN, CAP_BPF, CAP_PERFMON, CAP_LINUX_IMMUTABLE, CAP_FOWNER, and CAP_DAC_OVERRIDE
+# cover the same operations when the unit is locked down later.
+
+[Install]
+WantedBy=multi-user.target
