@@ -32,6 +32,7 @@ type State struct {
 	Base         string `json:"base,omitempty"`
 	BaseBytes    int64  `json:"base_bytes,omitempty"`
 	Incr         string `json:"incr,omitempty"`
+	IncrBytes    int64  `json:"incr_bytes,omitempty"`
 	PendingMerge bool   `json:"pending_merge,omitempty"`
 	NextRun      int64  `json:"next_run,omitempty"`
 }
@@ -197,6 +198,7 @@ func full(ctx context.Context, run Runner, st State, req Request) (State, []stri
 	st.Base = name
 	st.BaseBytes = n
 	st.Incr = ""
+	st.IncrBytes = 0
 	st.PendingMerge = false
 	return st, nil, nil
 }
@@ -212,6 +214,7 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 	}
 	prev := st.Incr
 	st.Incr = name
+	st.IncrBytes = n
 	if NeedsMerge(n, st.BaseBytes, req.Ratio) {
 		st.PendingMerge = true
 		return st, nil, nil
@@ -236,6 +239,7 @@ func merge(ctx context.Context, run Runner, st State, req Request) (State, []str
 	st.Base = name
 	st.BaseBytes = n
 	st.Incr = ""
+	st.IncrBytes = 0
 	st.PendingMerge = false
 	return st, drop, nil
 }

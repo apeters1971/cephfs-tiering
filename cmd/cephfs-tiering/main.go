@@ -17,6 +17,7 @@ import (
 	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/cluster"
 	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/dash"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/manual"
 	"cephfs-tiering/internal/membership"
@@ -88,6 +89,19 @@ func run(args []string) {
 	defer running.Close()
 	log.Info("kv ready", "replicas", running.Replicas, "url", running.NC.ConnectedUrl())
 
+	var series *dash.Series
+	if cfg.Dashboard.On() {
+		series = dash.NewSeries()
+		if err := series.Bind(ctx, cfg.NodeID, running.Store); err != nil {
+			log.Error("dashboard history", "err", err)
+			os.Exit(1)
+		}
+		if _, err := dash.Start(ctx, cfg, running.Store, log); err != nil {
+			log.Error("dashboard", "err", err)
+			os.Exit(1)
+		}
+	}
+
 	p, err := openProbe(cfg)
 	if err != nil {
 		log.Error("probe", "err", err)
@@ -97,6 +111,7 @@ func run(args []string) {
 		defer p.Close()
 	}
 	ag := agent.New(cfg, running.Store, fsys.NewOS(), p, running.NC, log)
+	ag.SetActivity(series)
 	if err := ag.Run(ctx); err != nil {
 		log.Error("agent", "err", err)
 		os.Exit(1)

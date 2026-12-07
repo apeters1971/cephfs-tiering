@@ -108,6 +108,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 	for {
 		mu.Lock()
 		pending := st.PendingMerge
+		before := st.Base
 		snapshot := st
 		mu.Unlock()
 		var drop []string
@@ -156,6 +157,14 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			if err := os.RemoveAll(filepath.Join(req.Prefix, name)); err != nil {
 				a.log.Warn("backup cleanup", "path", rel, "archive", name, "err", err)
 			}
+		}
+		switch {
+		case before == "":
+			a.noteBackup("full", st.BaseBytes)
+		case pending:
+			a.noteBackup("merge", st.BaseBytes)
+		default:
+			a.noteBackup("incremental", st.IncrBytes)
 		}
 		a.log.Info("backup", "path", rel, "base", st.Base, "incremental", st.Incr)
 		return

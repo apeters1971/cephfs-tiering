@@ -33,6 +33,26 @@ type BackupConfig struct {
 	MinSize    int64    `yaml:"min_size"`
 }
 
+// DashboardConfig is the HTTPS page on this gateway. Enabled is on when the
+// field is omitted. The password defaults to adminsecret until it is changed.
+type DashboardConfig struct {
+	Enabled  *bool  `yaml:"enabled"`
+	Listen   string `yaml:"listen"`
+	Cert     string `yaml:"cert"`
+	Key      string `yaml:"key"`
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
+}
+
+// On reports whether the dashboard should listen. An omitted enabled field
+// starts it.
+func (d DashboardConfig) On() bool {
+	if d.Enabled == nil {
+		return true
+	}
+	return *d.Enabled
+}
+
 type Duration time.Duration
 
 func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
@@ -145,27 +165,28 @@ type OfflinePolicy struct {
 // Config is one gateway's settings. A zero byte or file rate means unlimited.
 // include_rewrites defaults to false, so only files seen being created are queued.
 type Config struct {
-	NodeID          string        `yaml:"node_id"`
-	Mount           string        `yaml:"mount"`
-	HotPool         string        `yaml:"hot_pool"`
-	ColdPool        string        `yaml:"cold_pool"`
-	TempDir         string        `yaml:"temp_dir"`
-	HoldDir         string        `yaml:"hold_dir"`
-	Probe           string        `yaml:"probe"`
-	ProbeObject     string        `yaml:"probe_object"`
-	IncludeRewrites bool          `yaml:"include_rewrites"`
-	MinSize         int64         `yaml:"min_size"`
-	MinIdle         Duration      `yaml:"min_idle"`
-	StableWindow    Duration      `yaml:"stable_window"`
-	LockTTL         Duration      `yaml:"lock_ttl"`
-	OrphanAfter     Duration      `yaml:"orphan_after"`
-	MaxAttempts     int           `yaml:"max_attempts"`
-	Gateway         GatewayConfig `yaml:"gateway"`
-	Global          GlobalConfig  `yaml:"global"`
-	Policy          PolicyConfig  `yaml:"policy"`
-	Archive         ArchiveConfig `yaml:"archive"`
-	Backup          BackupConfig  `yaml:"backup"`
-	NATS            NATSConfig    `yaml:"nats"`
+	NodeID          string          `yaml:"node_id"`
+	Mount           string          `yaml:"mount"`
+	HotPool         string          `yaml:"hot_pool"`
+	ColdPool        string          `yaml:"cold_pool"`
+	TempDir         string          `yaml:"temp_dir"`
+	HoldDir         string          `yaml:"hold_dir"`
+	Probe           string          `yaml:"probe"`
+	ProbeObject     string          `yaml:"probe_object"`
+	IncludeRewrites bool            `yaml:"include_rewrites"`
+	MinSize         int64           `yaml:"min_size"`
+	MinIdle         Duration        `yaml:"min_idle"`
+	StableWindow    Duration        `yaml:"stable_window"`
+	LockTTL         Duration        `yaml:"lock_ttl"`
+	OrphanAfter     Duration        `yaml:"orphan_after"`
+	MaxAttempts     int             `yaml:"max_attempts"`
+	Gateway         GatewayConfig   `yaml:"gateway"`
+	Global          GlobalConfig    `yaml:"global"`
+	Policy          PolicyConfig    `yaml:"policy"`
+	Archive         ArchiveConfig   `yaml:"archive"`
+	Backup          BackupConfig    `yaml:"backup"`
+	Dashboard       DashboardConfig `yaml:"dashboard"`
+	NATS            NATSConfig      `yaml:"nats"`
 }
 
 func Load(path string) (Config, error) {
@@ -242,6 +263,7 @@ func (c *Config) ApplyDefaults() {
 	if c.Backup.ArchiveDir == "" {
 		c.Backup.ArchiveDir = "/var/lib/cephfs-tiering/backup"
 	}
+	c.dashboardDefaults()
 	if !c.Backup.Enabled {
 		return
 	}
@@ -259,6 +281,24 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Backup.MinSize == 0 {
 		c.Backup.MinSize = 1 << 20
+	}
+}
+
+func (c *Config) dashboardDefaults() {
+	if c.Dashboard.Listen == "" {
+		c.Dashboard.Listen = ":8443"
+	}
+	if c.Dashboard.User == "" {
+		c.Dashboard.User = "admin"
+	}
+	if c.Dashboard.Password == "" {
+		c.Dashboard.Password = "adminsecret"
+	}
+	if c.Dashboard.Cert == "" {
+		c.Dashboard.Cert = "/var/lib/cephfs-tiering/dashboard.crt"
+	}
+	if c.Dashboard.Key == "" {
+		c.Dashboard.Key = "/var/lib/cephfs-tiering/dashboard.key"
 	}
 }
 
@@ -392,6 +432,17 @@ func (c Config) Validate() error {
 		}
 		if !strings.Contains(c.Backup.ZipPrefix, "://") {
 			return fmt.Errorf("backup.zip_prefix must be an XRootD URL")
+		}
+	}
+	if c.Dashboard.On() {
+		if c.Dashboard.Listen == "" {
+			return fmt.Errorf("dashboard.listen is required")
+		}
+		if c.Dashboard.User == "" || c.Dashboard.Password == "" {
+			return fmt.Errorf("dashboard.user and dashboard.password are required")
+		}
+		if c.Dashboard.Cert == "" || c.Dashboard.Key == "" {
+			return fmt.Errorf("dashboard.cert and dashboard.key are required")
 		}
 	}
 	return nil

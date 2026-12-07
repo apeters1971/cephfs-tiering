@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cephfs-tiering</title>
+<style>
+  :root {
+    --ink: #1c1917;
+    --muted: #57534e;
+    --line: #e7e5e4;
+    --paper: #f6f3ee;
+    --card: #fffdfb;
+    --teal: #0f766e;
+    --teal-soft: #ccfbf1;
+    --amber: #b45309;
+    --amber-soft: #ffedd5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 15px/1.45 system-ui, sans-serif;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 16px;
+    padding: 22px 28px 8px;
+  }
+  h1 { font-size: 22px; font-weight: 650; margin: 0; letter-spacing: -0.02em; }
+  h2 { font-size: 15px; margin: 0 0 12px; font-weight: 650; }
+  .meta { color: var(--muted); font-size: 13px; }
+  main { padding: 8px 28px 40px; max-width: 1100px; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px 16px 12px;
+  }
+  .card .k { color: var(--muted); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
+  .card .v { font-size: 28px; font-weight: 650; letter-spacing: -0.03em; margin-top: 4px; }
+  .card .s { color: var(--muted); font-size: 12px; min-height: 1.2em; }
+  .card.fail .v { color: var(--amber); }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px;
+    margin: 12px 0;
+  }
+  .bars { display: flex; align-items: flex-end; gap: 3px; height: 120px; }
+  .bars i {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    height: 100%;
+    min-width: 0;
+  }
+  .bars b, .bars s {
+    display: block;
+    width: 100%;
+    border-radius: 2px 2px 0 0;
+  }
+  .bars b { background: var(--teal); }
+  .bars s { background: var(--amber); }
+  .legend { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .legend em { font-style: normal; }
+  .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; color: var(--muted); font-weight: 550; font-size: 12px; }
+  td, th { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); }
+  .empty { color: var(--muted); }
+  @media (max-width: 800px) {
+    .cards { grid-template-columns: repeat(2, 1fr); }
+    header, main { padding-left: 16px; padding-right: 16px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>cephfs-tiering</h1>
+  <div class="meta" id="meta">loading</div>
+</header>
+<main>
+  <h2>Tiering</h2>
+  <div class="cards">
+    <div class="card"><div class="k">Queued</div><div class="v" id="queued">–</div><div class="s" id="queued-b"></div></div>
+    <div class="card"><div class="k">Running</div><div class="v" id="running">–</div><div class="s">claimed or copying</div></div>
+    <div class="card"><div class="k">Executed</div><div class="v" id="executed">–</div><div class="s" id="executed-b"></div></div>
+    <div class="card fail"><div class="k">Failed</div><div class="v" id="failed">–</div><div class="s" id="skipped"></div></div>
+  </div>
+  <section class="panel">
+    <h2>Migrations across the gateways</h2>
+    <div class="bars" id="tier-bars"></div>
+    <div class="legend"><span class="swatch" style="background:#0f766e"></span>finished <span class="swatch" style="background:#b45309"></span>failed <em id="tier-note"></em></div>
+  </section>
+
+  <h2>Backup</h2>
+  <div class="cards">
+    <div class="card"><div class="k">Trees</div><div class="v" id="trees">–</div><div class="s" id="trees-s"></div></div>
+    <div class="card"><div class="k">Running</div><div class="v" id="bk-running">–</div><div class="s" id="merging"></div></div>
+    <div class="card"><div class="k">Full volume</div><div class="v" id="full-bytes">–</div><div class="s" id="full-n"></div></div>
+    <div class="card"><div class="k">Incremental volume</div><div class="v" id="incr-bytes">–</div><div class="s" id="incr-n"></div></div>
+  </div>
+  <section class="panel">
+    <h2>Backups finished across the gateways</h2>
+    <div class="bars" id="bk-bars"></div>
+    <div class="legend">each bar is 15 minutes, across the last 24 hours</div>
+  </section>
+  <section class="panel">
+    <h2>Running now</h2>
+    <table>
+      <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
+      <tbody id="active"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const fmt = new Intl.NumberFormat();
+function bytes(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? fmt.format(v) : v.toFixed(v >= 10 ? 0 : 1)) + " " + u[i];
+}
+function bars(id, points, fail) {
+  const el = document.getElementById(id);
+  const max = Math.max(1, ...points.map(p => p.ok + (fail ? p.fail : 0)));
+  el.innerHTML = points.map(p => {
+    const ok = (p.ok / max) * 100;
+    const bad = fail ? (p.fail / max) * 100 : 0;
+    const when = new Date(p.at * 1000).toLocaleString();
+    return `<i title="${when}: ${p.ok} done${fail ? ", " + p.fail + " failed" : ""}"><b style="height:${ok}%"></b><s style="height:${bad}%"></s></i>`;
+  }).join("");
+}
+function row(path, kind, owner) {
+  return `<tr><td>${path}</td><td>${kind}</td><td>${owner}</td></tr>`;
+}
+async function tick() {
+  const res = await fetch("/api/stats");
+  if (!res.ok) return;
+  const s = await res.json();
+  document.getElementById("meta").textContent =
+    s.node + " · " + s.gateways + " gateways live · " + new Date(s.now).toLocaleTimeString();
+  document.getElementById("queued").textContent = fmt.format(s.tiering.queued);
+  document.getElementById("queued-b").textContent = bytes(s.tiering.bytes_queued) + " waiting";
+  document.getElementById("running").textContent = fmt.format(s.tiering.running);
+  document.getElementById("executed").textContent = fmt.format(s.tiering.executed);
+  document.getElementById("executed-b").textContent = bytes(s.tiering.bytes_executed) + " stored in the new tier";
+  document.getElementById("failed").textContent = fmt.format(s.tiering.failed);
+  document.getElementById("skipped").textContent = fmt.format(s.tiering.skipped) + " skipped";
+  const done = s.timeline.reduce((n, p) => n + p.ok, 0);
+  const bad = s.timeline.reduce((n, p) => n + p.fail, 0);
+  document.getElementById("tier-note").textContent = " · " + fmt.format(done) + " finished, " + fmt.format(bad) + " failed in this window";
+  bars("tier-bars", s.timeline, true);
+  document.getElementById("trees").textContent = fmt.format(s.backup.trees);
+  document.getElementById("trees-s").textContent = fmt.format(s.backup.full) + " with a full archive";
+  document.getElementById("bk-running").textContent = fmt.format(s.backup.running);
+  document.getElementById("merging").textContent = fmt.format(s.backup.merging) + " waiting to merge";
+  document.getElementById("full-bytes").textContent = bytes(s.backup.full_bytes);
+  document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " full archives";
+  document.getElementById("incr-bytes").textContent = bytes(s.backup.incremental_bytes);
+  document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " incrementals kept";
+  bars("bk-bars", s.backup_timeline, false);
+  const body = document.getElementById("active");
+  const rows = s.backup.active || [];
+  body.innerHTML = rows.length ? rows.map(r => row(r.path, r.kind, r.owner)).join("") : `<tr><td class="empty" colspan="3">Nothing is running.</td></tr>`;
+}
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>

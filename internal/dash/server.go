@@ -1,0 +1,112 @@
+package dash
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	_ "embed"
+	"encoding/json"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/store"
+)
+
+//go:embed page.html
+var pageHTML []byte
+
+const defaultPassword = "adminsecret"
+
+// Start serves the dashboard over HTTPS until ctx is cancelled.
+// The returned address is the bound host:port.
+func Start(ctx context.Context, cfg config.Config, st store.Store, log *slog.Logger) (string, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if cfg.Dashboard.Password == defaultPassword {
+		log.Warn("dashboard password is still the default", "user", cfg.Dashboard.User)
+	}
+	cert, err := EnsureCert(cfg.Dashboard.Cert, cfg.Dashboard.Key, cfg.NodeID)
+	if err != nil {
+		return "", err
+	}
+	h := &handler{node: cfg.NodeID, store: st}
+	srv := &http.Server{
+		Addr: cfg.Dashboard.Listen,
+		Handler: basicAuth(cfg.Dashboard.User, cfg.Dashboard.Password, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/stats" {
+				h.stats(w, r)
+				return
+			}
+			if r.URL.Path != "/" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(pageHTML)
+		})),
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		},
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	ln, err := net.Listen("tcp", cfg.Dashboard.Listen)
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	log.Info("dashboard", "url", "https://"+addr, "user", cfg.Dashboard.User)
+	go func() {
+		<-ctx.Done()
+		shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shut)
+	}()
+	go func() {
+		if err := srv.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
+			log.Error("dashboard", "err", err)
+		}
+	}()
+	return addr, nil
+}
+
+type handler struct {
+	node  string
+	store store.Store
+}
+
+func (h *handler) stats(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	view, err := Snapshot(ctx, h.node, h.store)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(view)
+}
+
+func basicAuth(user, password string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || !same(u, user) || !same(p, password) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="cephfs-tiering"`)
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func same(a, b string) bool {
+	da := sha256.Sum256([]byte(a))
+	db := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
+}

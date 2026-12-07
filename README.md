@@ -39,6 +39,8 @@ The online close path only demotes. Fullness only demotes. Reconcile is what mov
 
 **Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under the mount. On a mount of the filesystem root, level 4 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
 
+**Dashboard.** Each gateway serves `https://<gateway>:8443` with the certificate in `dashboard.cert`. The first start creates a self-signed pair. The browser asks for `dashboard.user` and `dashboard.password`, which start as `admin` and `adminsecret`. The tiering counts, the backup totals, and both 24-hour timelines are the shared store, so every gateway's page shows the same cluster. Each gateway writes the migrations and backups it finished into that store, in 15-minute steps. Backup shows how many trees have a full archive, how many are running, and the uncompressed size of the current full and incremental images. Set `dashboard.enabled` to `false` to leave the page off.
+
 ## Layout
 
 ```
@@ -265,6 +267,17 @@ backup:
   archive_dir: /var/lib/cephfs-tiering/backup
   zip_prefix: root://xrootd.example:1094//tape/hpack
   min_size: 1048576
+
+# HTTPS dashboard on this gateway. A missing enabled field also starts it.
+# The first start writes a self-signed certificate. Replace the password
+# before the port is reachable beyond the gateway.
+dashboard:
+  enabled: true
+  listen: ":8443"
+  user: admin
+  password: adminsecret
+  cert: /var/lib/cephfs-tiering/dashboard.crt
+  key: /var/lib/cephfs-tiering/dashboard.key
 
 # Wait this long after the file was last seen before claiming it.
 min_idle: 30s

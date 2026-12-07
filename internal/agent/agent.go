@@ -59,6 +59,7 @@ type Agent struct {
 	archiveActive atomic.Int32
 	backupRun     backup.Runner
 	backupBusy    atomic.Bool
+	activity      Activity
 	tape          archive.Client
 	wg            sync.WaitGroup
 	lastBps       int64
@@ -90,6 +91,29 @@ func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats
 		ag.backupRun = backup.Command{}
 	}
 	return ag
+}
+
+// Activity receives migrations and backups finished on this gateway.
+type Activity interface {
+	NoteTier(ok bool, bytes int64)
+	NoteBackup(kind string, bytes int64)
+}
+
+// SetActivity attaches the dashboard timeline. A nil sink discards events.
+func (a *Agent) SetActivity(act Activity) {
+	a.activity = act
+}
+
+func (a *Agent) noteTier(ok bool, n int64) {
+	if a.activity != nil {
+		a.activity.NoteTier(ok, n)
+	}
+}
+
+func (a *Agent) noteBackup(kind string, n int64) {
+	if a.activity != nil {
+		a.activity.NoteBackup(kind, n)
+	}
 }
 
 // Run heartbeats, consumes probe candidates, and migrates until ctx is cancelled.
@@ -305,6 +329,7 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 			return
 		}
 		a.log.Info("archived", "path", rec.Path, "target", rec.Target, "recall", rec.RecallTo)
+		a.noteTier(true, rec.Size)
 		return
 	}
 	if rec.Promote() && a.cfg.HotPool == "" {
@@ -320,6 +345,7 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		return
 	}
 	a.log.Info("migrated", "path", rec.Path, "bytes", out.Size, "inode", out.Inode)
+	a.noteTier(true, out.Size)
 }
 
 func (a *Agent) deps(key string, rec record.File) migrate.Deps {
@@ -361,6 +387,7 @@ func (a *Agent) release(ctx context.Context, key string, rec record.File, cause 
 		return
 	}
 	now := time.Now()
+	failed := false
 	requeue := func() {
 		cur.State = cur.QueueState()
 		switch {
@@ -390,6 +417,7 @@ func (a *Agent) release(ctx context.Context, key string, rec record.File, cause 
 		cur.LastError = cause.Error()
 		if cur.Attempts >= a.cfg.MaxAttempts {
 			cur.State = record.StateError
+			failed = true
 		} else {
 			requeue()
 		}
@@ -403,6 +431,10 @@ func (a *Agent) release(ctx context.Context, key string, rec record.File, cause 
 	}
 	if _, err := a.store.CAS(ctx, key, buf, rev); err != nil {
 		a.log.Warn("release cas", "key", key, "err", err)
+		return
+	}
+	if failed {
+		a.noteTier(false, cur.Size)
 	}
 }
 

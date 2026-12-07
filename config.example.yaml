@@ -95,6 +95,16 @@ backup:
   zip_prefix: root://xrootd.example:1094//tape/hpack
   min_size: 1048576
 
+# HTTPS page on this gateway. Omit enabled to start it.
+# Change the password before exposing the port.
+dashboard:
+  enabled: true
+  listen: ":8443"
+  user: admin
+  password: adminsecret
+  cert: /var/lib/cephfs-tiering/dashboard.crt
+  key: /var/lib/cephfs-tiering/dashboard.key
+
 min_idle: 30s
 stable_window: 2s
 lock_ttl: 30s
