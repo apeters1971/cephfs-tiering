@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/policy"
 )
 
@@ -60,6 +61,33 @@ type PolicyConfig struct {
 	Realtime       RealtimePolicy `yaml:"realtime"`
 	Fullness       FullnessPolicy `yaml:"fullness"`
 	Offline        OfflinePolicy  `yaml:"offline"`
+	Archive        ArchivePolicy  `yaml:"archive"`
+}
+
+// ArchiveConfig is the tape endpoint. UID and GID own a sealed file.
+// MaxTasks is this gateway's cap. GlobalTasks is split across live gateways;
+// zero means each gateway uses its own cap.
+type ArchiveConfig struct {
+	Endpoint    string `yaml:"endpoint"`
+	Prefix      string `yaml:"prefix"`
+	UID         int    `yaml:"uid"`
+	GID         int    `yaml:"gid"`
+	MaxTasks    int    `yaml:"max_tasks"`
+	GlobalTasks int    `yaml:"global_tasks"`
+	Bin         string `yaml:"bin"`
+}
+
+// ArchivePolicy selects files for tape. AccessAge, ModifyAge, size, prefixes,
+// and names are combined: every constraint that is set must match. Zero ages
+// and empty lists are not constraints. With nothing set, no file is selected
+// and only an xattr or the CLI queues one.
+type ArchivePolicy struct {
+	Enabled   bool     `yaml:"enabled"`
+	MinBytes  int64    `yaml:"min_bytes"`
+	AccessAge Duration `yaml:"access_age"`
+	ModifyAge Duration `yaml:"modify_age"`
+	Prefixes  []string `yaml:"prefixes"`
+	Names     []string `yaml:"names"`
 }
 
 // RealtimePolicy is the close-path size cutoff. Files at least MinBytes are
@@ -117,6 +145,7 @@ type Config struct {
 	Gateway         GatewayConfig `yaml:"gateway"`
 	Global          GlobalConfig  `yaml:"global"`
 	Policy          PolicyConfig  `yaml:"policy"`
+	Archive         ArchiveConfig `yaml:"archive"`
 	NATS            NATSConfig    `yaml:"nats"`
 }
 
@@ -176,8 +205,23 @@ func (c *Config) ApplyDefaults() {
 	if c.NATS.StoreDir == "" {
 		c.NATS.StoreDir = "/var/lib/cephfs-tiering/jetstream"
 	}
-	if c.Policy.Offline.Enabled && c.Policy.Offline.Interval == 0 {
+	if (c.Policy.Offline.Enabled || c.Policy.Archive.Enabled) && c.Policy.Offline.Interval == 0 {
 		c.Policy.Offline.Interval = Duration(24 * time.Hour)
+	}
+	if c.Archive.MaxTasks == 0 {
+		c.Archive.MaxTasks = 1
+	}
+	if c.Archive.Bin == "" {
+		c.Archive.Bin = "xrdcp"
+	}
+}
+
+// ArchiveRule is the tape selection rule.
+func (c Config) ArchiveRule() archive.Rule {
+	p := c.Policy.Archive
+	return archive.Rule{
+		MinBytes: p.MinBytes, AccessAge: p.AccessAge.D(), ModifyAge: p.ModifyAge.D(),
+		Prefixes: p.Prefixes, Names: p.Names, Endpoint: c.Archive.Endpoint,
 	}
 }
 
@@ -265,6 +309,21 @@ func (c Config) Validate() error {
 	}
 	if c.Policy.Offline.Interval < 0 || c.Policy.Offline.AccessAge < 0 || c.Policy.Offline.ModifyAge < 0 {
 		return fmt.Errorf("policy durations must be >= 0")
+	}
+	if c.Policy.Archive.MinBytes < 0 || c.Policy.Archive.AccessAge < 0 || c.Policy.Archive.ModifyAge < 0 {
+		return fmt.Errorf("archive policy thresholds must be >= 0")
+	}
+	if c.Archive.GlobalTasks < 0 || c.Archive.MaxTasks < 1 {
+		return fmt.Errorf("archive task counts must be >= 0, and max_tasks at least 1")
+	}
+	if c.Policy.Archive.Enabled && c.Archive.Endpoint == "" {
+		return fmt.Errorf("archive.endpoint is required when policy.archive is enabled")
+	}
+	if c.Archive.Endpoint != "" && !strings.Contains(c.Archive.Endpoint, "://") {
+		return fmt.Errorf("archive.endpoint must be an XRootD URL")
+	}
+	if c.Archive.Endpoint != "" && c.Archive.UID == 0 && c.Archive.GID == 0 {
+		return fmt.Errorf("archive.uid and archive.gid must name the ontape account")
 	}
 	return nil
 }

@@ -10,7 +10,9 @@ Two paths select files. Both write the same record into a shared key-value store
 
 **Fullness.** Both paths also watch how full the mount is. When used space reaches `policy.fullness.percent`, the size cutoff drops to `policy.fullness.min_bytes` and the walk stops requiring an old atime or mtime, so large files move before the volume returns `ENOSPC`. `percent: 0` disables that guard. The check is a `statfs` sample, taken at most every 5 seconds, on the close path and at the start of a walk.
 
-**By hand.** `cephfs-tiering migrate -to cold` or `-to hot` queues one file and skips the size, extension, and age rules. `-to hot` copies it onto `hot_pool`. The same swap is used in both directions. `enqueue` is the same as `migrate -to cold`. The gateway that owns the inode claims the record; this does not have to be the machine where the command was run.
+**By hand.** `cephfs-tiering migrate -to capacity` (alias `warm`) or `-to performance` (alias `hot`) queues one file and skips the size, extension, and age rules. `-to performance` copies it onto `hot_pool`. `enqueue` is a demotion onto the capacity pool. The gateway that owns the inode claims the record; this does not have to be the machine where the command was run.
+
+**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there, under `archive.prefix` plus its path relative to `mount`, when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint. After the upload the inode is owned by `archive.uid`:`archive.gid`, mode `000`, with no POSIX ACL. The previous uid, gid, mode, and ACL are stored in `user.cephfs.tier.*`. NFS and unprivileged CephFS clients then get `EACCES`. Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity, and clears the request. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
 
 ## Layout
 
@@ -200,6 +202,26 @@ policy:
     cold_extensions: []
     # Move a file back when its layout pool disagrees with this policy.
     reconcile: false
+  # Tape. Every set constraint must match. Zero and empty match anything,
+  # and with nothing set only the xattr or the CLI queues a file.
+  archive:
+    enabled: false
+    min_bytes: 1048576
+    access_age: 2160h
+    modify_age: 2160h
+    prefixes: []
+    names: []
+
+# XRootD tape. uid/gid own a sealed file (mode 000, no ACL).
+# global_tasks is split across live gateways; 0 uses max_tasks on each.
+archive:
+  endpoint: root://xrootd.example:1094
+  prefix: /tape/cephfs
+  uid: 4711
+  gid: 4711
+  max_tasks: 2
+  global_tasks: 4
+  bin: xrdcp
 
 # Wait this long after the file was last seen before claiming it.
 min_idle: 30s
@@ -282,8 +304,9 @@ The unit runs as root. Root covers the probe, the immutable ioctl, and the Ceph 
 ```
 cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
 cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
-cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to cold /mnt/cephfs/path
-cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to hot /mnt/cephfs/path
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to capacity /mnt/cephfs/path
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to performance /mnt/cephfs/path
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to archive /mnt/cephfs/path
 ```
 
-`run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `migrate` queues one regular file under `mount`. `-to cold` demotes it. `-to hot` promotes it and requires `hot_pool`. A file that is already claimed is left alone. `enqueue` is a demotion with the same effect as `-to cold`.
+`run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `migrate` queues one regular file under `mount`. `-to capacity` (alias `warm`) demotes it onto `cold_pool`. `-to performance` (alias `hot`) promotes it and requires `hot_pool`. `-to archive` (alias `cold`) copies it to the XRootD endpoint. A file already on tape is pulled back when the target is `performance` or `capacity`. A file that is already claimed is left alone. `enqueue` demotes onto the capacity pool. The same requests can be queued by writing `user.cephfs.tier.archive` or `user.cephfs.tier.recall`; the scan clears them after the move.

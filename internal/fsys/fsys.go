@@ -25,6 +25,8 @@ type Info struct {
 	Inode      uint64
 	Dev        uint64
 	Mode       os.FileMode
+	Uid        int
+	Gid        int
 }
 
 // LayoutPoolXattr is the CephFS pool that holds a file's bytes.
@@ -60,8 +62,15 @@ type Ops interface {
 	EnsureCold(tempDir, holdDir, pool string) error
 	ListDir(path string) ([]string, error)
 	// Xattr reads one extended attribute. CephFS directories expose
-	// ceph.dir.rctime here.
+	// ceph.dir.rctime here. A missing attribute returns an error.
 	Xattr(path, name string) (string, error)
+	SetXattr(path, name, val string) error
+	RemoveXattr(path, name string) error
+	// XattrBytes and SetXattrBytes keep a raw value such as a POSIX ACL.
+	XattrBytes(path, name string) ([]byte, error)
+	SetXattrBytes(path, name string, val []byte) error
+	Chown(path string, uid, gid int) error
+	Chmod(path string, mode os.FileMode) error
 	// Usage reports capacity for the filesystem that holds path.
 	Usage(path string) (Usage, error)
 }

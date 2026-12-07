@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 )
 
 type State string
@@ -18,15 +19,22 @@ const (
 	StateCold      State = "cold"
 	StatePromote   State = "promote"
 	StatePromoted  State = "promoted"
+	StateArchive   State = "archive"
+	StateArchived  State = "archived"
+	StateRecall    State = "recall"
 	StateSkipped   State = "skipped"
 	StateError     State = "error"
 )
 
 const (
-	// TargetCold moves the file onto the cold pool. An empty target means the same.
+	// TargetCold moves the file onto the capacity pool. An empty target means the same.
 	TargetCold = "cold"
-	// TargetHot moves the file onto the hot pool.
+	// TargetHot moves the file onto the performance pool.
 	TargetHot = "hot"
+	// TargetArchive copies the file to the tape endpoint and seals the inode.
+	TargetArchive = "archive"
+	// TargetRecall pulls an archived file back onto a disk pool.
+	TargetRecall = "recall"
 )
 
 // File is the tiering state of one inode.
@@ -36,14 +44,16 @@ const (
 // files for the in-flight attempt and is kept on the cold record until the
 // hold link has been removed.
 type File struct {
-	Path        string `json:"path"`
-	Dev         uint64 `json:"dev"`
-	Inode       uint64 `json:"inode"`
-	Size        int64  `json:"size"`
-	MTime       int64  `json:"mtime"`
-	State       State  `json:"state"`
-	Tier        string `json:"tier,omitempty"`
-	Target      string `json:"target,omitempty"`
+	Path   string `json:"path"`
+	Dev    uint64 `json:"dev"`
+	Inode  uint64 `json:"inode"`
+	Size   int64  `json:"size"`
+	MTime  int64  `json:"mtime"`
+	State  State  `json:"state"`
+	Tier   string `json:"tier,omitempty"`
+	Target string `json:"target,omitempty"`
+	// RecallTo is "performance" or "capacity" while Target is recall.
+	RecallTo    string `json:"recall_to,omitempty"`
 	Force       bool   `json:"force,omitempty"`
 	Owner       string `json:"owner,omitempty"`
 	Fence       string `json:"fence,omitempty"`
@@ -64,23 +74,59 @@ func GatewayKey(id string) string {
 	return "gw." + id
 }
 
-// Promote reports a request to move the file onto the hot pool.
+// Promote reports a request to move the file onto the performance pool.
 func (f File) Promote() bool { return f.Target == TargetHot }
+
+// ToArchive reports a request to copy the file to tape.
+func (f File) ToArchive() bool { return f.Target == TargetArchive }
+
+// ToRecall reports a request to pull an archived file back to disk.
+func (f File) ToRecall() bool { return f.Target == TargetRecall }
+
+// OnTape reports a pool or tape move that uses the archive worker.
+func (f File) OnTape() bool { return f.ToArchive() || f.ToRecall() }
 
 // QueueState is the state that waits to be claimed for this record's target.
 func (f File) QueueState() State {
-	if f.Promote() {
+	switch {
+	case f.ToArchive():
+		return StateArchive
+	case f.ToRecall():
+		return StateRecall
+	case f.Promote():
 		return StatePromote
+	default:
+		return StateHot
 	}
-	return StateHot
 }
 
 // DoneState is the state stored after the swap succeeds.
 func (f File) DoneState() State {
-	if f.Promote() {
+	switch {
+	case f.ToArchive():
+		return StateArchived
+	case f.Promote():
 		return StatePromoted
+	default:
+		return StateCold
 	}
-	return StateCold
+}
+
+// Resolve maps a tier name to the stored target.
+// performance and hot are the fast pool. capacity and warm are the disk pool.
+// archive and cold are tape. recallTo is set for a disk tier so a file that
+// is already on tape can be pulled back there.
+func Resolve(to string) (target, recallTo string, err error) {
+	switch strings.ToLower(strings.TrimSpace(to)) {
+	case "hot", "performance":
+		return TargetHot, "performance", nil
+	case "warm", "capacity":
+		return TargetCold, "capacity", nil
+	case "cold", "archive":
+		return TargetArchive, "", nil
+	default:
+		return "", "", fmt.Errorf("target must be performance, capacity, or archive")
+	}
 }
 
 // ScanKey is the cursor for one directory's CephFS rctime.

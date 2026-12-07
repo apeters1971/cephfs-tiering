@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/probe"
@@ -144,11 +145,68 @@ func TestObserveAppliesRealtimePolicy(t *testing.T) {
 	if keys := ag.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(1, 3) {
 		t.Fatalf("realtime keys %#v", keys)
 	}
-
 	fs.SetUsage(1000, 50)
 	full := New(cfg, memstore.New(), fs, nil, nil, nil)
 	full.observe(context.Background(), probe.Candidate{Path: "/mnt/tight.dat", Dev: 1, Inode: 4, Size: 10})
 	if keys := full.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(1, 4) {
 		t.Fatalf("fullness keys %#v", keys)
+	}
+}
+
+func TestScanQueuesTapeAndRecall(t *testing.T) {
+	fs := fsys.NewMem()
+	fs.Mkdir("/mnt")
+	fs.Mkdir("/mnt/data")
+	old := time.Now().Add(-48 * time.Hour)
+	fs.Seed("/mnt/data/log-old.dat", 1, 4, []byte("0123456789"))
+	fs.SetTimes("/mnt/data/log-old.dat", old, old)
+	fs.Seed("/mnt/data/log-new.dat", 1, 5, []byte("0123456789"))
+	fs.SetTimes("/mnt/data/log-new.dat", time.Now(), time.Now())
+	fs.Seed("/mnt/data/keep.dat", 1, 6, []byte("0123456789"))
+	fs.SetTimes("/mnt/data/keep.dat", time.Now(), time.Now())
+	if err := fs.SetXattr("/mnt/data/keep.dat", archive.XattrArchive, "1"); err != nil {
+		t.Fatal(err)
+	}
+	fs.Seed("/mnt/data/back.dat", 1, 7, []byte("x"))
+	if err := fs.SetXattr("/mnt/data/back.dat", archive.XattrState, "archive"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SetXattr("/mnt/data/back.dat", archive.XattrRecall, "capacity"); err != nil {
+		t.Fatal(err)
+	}
+	fs.SetXattr("/mnt", "ceph.dir.rctime", "1.0")
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/mnt", HotPool: "hot", ColdPool: "cold",
+		MinSize: 1 << 40,
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Archive: config.ArchiveConfig{Endpoint: "root://eos:1094", Prefix: "/tape", UID: 9, GID: 9},
+		Policy: config.PolicyConfig{Archive: config.ArchivePolicy{
+			Enabled: true, MinBytes: 1, AccessAge: config.Duration(24 * time.Hour),
+			ModifyAge: config.Duration(24 * time.Hour), Prefixes: []string{"data"}, Names: []string{"log-"},
+		}},
+	}
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.runScan(context.Background())
+
+	assertState := func(ino uint64, state record.State, target, recall string) {
+		t.Helper()
+		raw, _, err := st.Get(context.Background(), record.FileKey(1, ino))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := record.Unmarshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != state || got.Target != target || got.RecallTo != recall {
+			t.Fatalf("inode %d: %+v", ino, got)
+		}
+	}
+	assertState(4, record.StateArchive, record.TargetArchive, "")
+	assertState(6, record.StateArchive, record.TargetArchive, "")
+	assertState(7, record.StateRecall, record.TargetRecall, "capacity")
+	if _, _, err := st.Get(context.Background(), record.FileKey(1, 5)); err == nil {
+		t.Fatal("a young file must not be archived by the policy")
 	}
 }

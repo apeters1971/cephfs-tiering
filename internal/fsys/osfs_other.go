@@ -2,7 +2,15 @@
 
 package fsys
 
-import "fmt"
+import (
+	"fmt"
+
+	"golang.org/x/sys/unix"
+)
+
+func absentXattr(err error) bool {
+	return err == unix.ENOATTR || err == unix.ENODATA
+}
 
 func (OS) SetImmutable(string, bool) error {
 	return fmt.Errorf("the immutable inode flag is only available on linux")

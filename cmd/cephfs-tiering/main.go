@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"cephfs-tiering/internal/agent"
+	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/cluster"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/fsys"
@@ -39,8 +40,9 @@ have work. A gateway that stops heartbeating loses its share on the next round.
 
   cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
   cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
-  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to cold /mnt/cephfs/path
-  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to hot /mnt/cephfs/path
+  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to capacity /mnt/cephfs/path
+  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to performance /mnt/cephfs/path
+  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to archive /mnt/cephfs/path
 `
 
 func main() {
@@ -139,9 +141,10 @@ func status(args []string) {
 		}
 		counts[rec.State]++
 	}
-	fmt.Printf("files: hot=%d promote=%d claimed=%d migrating=%d cold=%d promoted=%d skipped=%d error=%d\n",
+	fmt.Printf("files: hot=%d promote=%d claimed=%d migrating=%d cold=%d promoted=%d archive=%d archived=%d recall=%d skipped=%d error=%d\n",
 		counts[record.StateHot], counts[record.StatePromote], counts[record.StateClaimed], counts[record.StateMigrating],
-		counts[record.StateCold], counts[record.StatePromoted], counts[record.StateSkipped], counts[record.StateError])
+		counts[record.StateCold], counts[record.StatePromoted], counts[record.StateArchive], counts[record.StateArchived],
+		counts[record.StateRecall], counts[record.StateSkipped], counts[record.StateError])
 }
 
 func enqueue(args []string) {
@@ -152,16 +155,16 @@ func enqueue(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering enqueue -c config.yaml PATH")
 		os.Exit(2)
 	}
-	inject(*configPath, fs.Arg(0), record.TargetCold)
+	inject(*configPath, fs.Arg(0), "capacity")
 }
 
 func migrateFile(args []string) {
 	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
 	configPath := fs.String("c", "", "config file")
-	to := fs.String("to", "", "hot or cold")
+	to := fs.String("to", "", "performance|hot, capacity|warm, or archive|cold")
 	_ = fs.Parse(args)
 	if *configPath == "" || *to == "" || fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering migrate -c config.yaml -to hot|cold PATH")
+		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering migrate -c config.yaml -to performance|capacity|archive PATH")
 		os.Exit(2)
 	}
 	inject(*configPath, fs.Arg(0), *to)
@@ -173,17 +176,34 @@ func inject(configPath, path, to string) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if to == record.TargetHot && cfg.HotPool == "" {
+	target, recallTo, err := record.Resolve(to)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if target == record.TargetHot && cfg.HotPool == "" {
 		fmt.Fprintln(os.Stderr, "hot_pool is not configured")
+		os.Exit(1)
+	}
+	if target == record.TargetArchive && cfg.Archive.Endpoint == "" {
+		fmt.Fprintln(os.Stderr, "archive.endpoint is not configured")
 		os.Exit(1)
 	}
 	if !underMount(cfg.Mount, path) {
 		fmt.Fprintf(os.Stderr, "%s is outside %s\n", path, cfg.Mount)
 		os.Exit(1)
 	}
-	info, err := fsys.NewOS().Stat(path)
+	osfs := fsys.NewOS()
+	info, err := osfs.Stat(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if archive.OnTape(osfs, path) && (target == record.TargetHot || target == record.TargetCold) {
+		target = record.TargetRecall
+	}
+	if target == record.TargetRecall && cfg.Archive.Endpoint == "" {
+		fmt.Fprintln(os.Stderr, "archive.endpoint is not configured")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -195,7 +215,7 @@ func inject(configPath, path, to string) {
 	}
 	defer nc.Close()
 	seen := time.Now().Add(-cfg.MinIdle.D())
-	key, err := manual.Queue(ctx, st, path, info, to, seen)
+	key, err := manual.Queue(ctx, st, path, info, target, recallTo, seen)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "migrate %s: %v\n", path, err)
 		os.Exit(1)

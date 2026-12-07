@@ -60,6 +60,25 @@ policy:
     cold_extensions: []
     # Move a file back when its layout pool disagrees with this policy.
     reconcile: false
+  archive:
+    enabled: false
+    min_bytes: 1048576
+    access_age: 2160h
+    modify_age: 2160h
+    prefixes: []
+    names: []
+
+# Copy a file to XRootD and leave it owned by uid:gid, mode 000, with no ACL.
+# The original owner, mode, and ACL are kept in user.cephfs.tier.*.
+# global_tasks is split across live gateways. 0 uses max_tasks on each.
+archive:
+  endpoint: root://xrootd.example:1094
+  prefix: /tape/cephfs
+  uid: 4711
+  gid: 4711
+  max_tasks: 2
+  global_tasks: 4
+  bin: xrdcp
 
 min_idle: 30s
 stable_window: 2s

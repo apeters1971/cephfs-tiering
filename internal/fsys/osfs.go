@@ -31,6 +31,8 @@ func (OS) Stat(path string) (Info, error) {
 		Inode:      uint64(st.Ino),
 		Dev:        uint64(st.Dev),
 		Mode:       fi.Mode(),
+		Uid:        int(st.Uid),
+		Gid:        int(st.Gid),
 	}, nil
 }
 
@@ -114,6 +116,43 @@ func (OS) EnsureCold(tempDir, holdDir, pool string) error {
 		return errors.New("cold pool is required")
 	}
 	return setDirLayout(tempDir, pool)
+}
+
+func (OS) SetXattr(path, name, val string) error {
+	return unix.Setxattr(path, name, []byte(val), 0)
+}
+
+func (OS) RemoveXattr(path, name string) error {
+	err := unix.Removexattr(path, name)
+	if err == nil || absentXattr(err) {
+		return nil
+	}
+	return err
+}
+
+func (OS) XattrBytes(path, name string) ([]byte, error) {
+	n, err := unix.Getxattr(path, name, nil)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, n)
+	n, err = unix.Getxattr(path, name, buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+func (OS) SetXattrBytes(path, name string, val []byte) error {
+	return unix.Setxattr(path, name, val, 0)
+}
+
+func (OS) Chown(path string, uid, gid int) error {
+	return unix.Lchown(path, uid, gid)
+}
+
+func (OS) Chmod(path string, mode os.FileMode) error {
+	return os.Chmod(path, mode.Perm())
 }
 
 func (OS) Xattr(path, name string) (string, error) {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/membership"
@@ -53,10 +54,12 @@ type Agent struct {
 	queued  map[string]bool
 	live    []string
 
-	active  atomic.Int32
-	wg      sync.WaitGroup
-	lastBps int64
-	lastFps int64
+	active        atomic.Int32
+	archiveActive atomic.Int32
+	tape          archive.Client
+	wg            sync.WaitGroup
+	lastBps       int64
+	lastFps       int64
 
 	usageAt time.Time
 	full    bool
@@ -66,7 +69,7 @@ func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Agent{
+	ag := &Agent{
 		id:     cfg.NodeID,
 		cfg:    cfg,
 		store:  st,
@@ -77,6 +80,10 @@ func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats
 		log:    log,
 		queued: make(map[string]bool),
 	}
+	if cfg.Archive.Endpoint != "" {
+		ag.tape = archive.Xrdcp{Bin: cfg.Archive.Bin}
+	}
+	return ag
 }
 
 // Run heartbeats, consumes probe candidates, and migrates until ctx is cancelled.
@@ -98,7 +105,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.consume(ctx)
 		}()
 	}
-	if a.cfg.Policy.Offline.Enabled {
+	if a.cfg.Policy.Offline.Enabled || a.cfg.Policy.Archive.Enabled {
 		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()
@@ -205,12 +212,22 @@ func (a *Agent) launch(ctx context.Context) {
 	}
 	a.refreshRate(ctx)
 	room := a.cfg.Gateway.MaxTasks - int(a.active.Load())
-	if room <= 0 {
+	archiveRoom := a.archiveLimit() - int(a.archiveActive.Load())
+	if room <= 0 && archiveRoom <= 0 {
 		return
 	}
-	keys := a.takePending(room * 4)
+	keys := a.takePending((room + archiveRoom + 1) * 4)
 	for _, key := range keys {
-		if int(a.active.Load()) >= a.cfg.Gateway.MaxTasks {
+		kind := a.jobKind(ctx, key)
+		if kind == "" {
+			continue
+		}
+		if kind == "archive" {
+			if int(a.archiveActive.Load()) >= a.archiveLimit() {
+				a.enqueue(key)
+				continue
+			}
+		} else if int(a.active.Load()) >= a.cfg.Gateway.MaxTasks {
 			a.enqueue(key)
 			continue
 		}
@@ -218,8 +235,17 @@ func (a *Agent) launch(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		a.active.Add(1)
 		a.wg.Add(1)
+		if rec.OnTape() {
+			a.archiveActive.Add(1)
+			go func(key string, rec record.File, rev uint64) {
+				defer a.wg.Done()
+				defer a.archiveActive.Add(-1)
+				a.runClaimed(ctx, key, rec, rev)
+			}(key, rec, rev)
+			continue
+		}
+		a.active.Add(1)
 		go func(key string, rec record.File, rev uint64) {
 			defer a.wg.Done()
 			defer a.active.Add(-1)
@@ -228,9 +254,44 @@ func (a *Agent) launch(ctx context.Context) {
 	}
 }
 
+func (a *Agent) archiveLimit() int {
+	return archive.TaskShare(a.id, a.liveIDs(), a.cfg.Archive.GlobalTasks, a.cfg.Archive.MaxTasks)
+}
+
+func (a *Agent) jobKind(ctx context.Context, key string) string {
+	raw, _, err := a.store.Get(ctx, key)
+	if err != nil {
+		return ""
+	}
+	rec, err := record.Unmarshal(raw)
+	if err != nil || !claimable(rec, time.Now()) {
+		return ""
+	}
+	if rec.OnTape() {
+		return "archive"
+	}
+	return "pool"
+}
+
 func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ uint64) {
 	if err := a.lim.WaitFile(ctx); err != nil {
 		a.release(ctx, key, rec, err)
+		return
+	}
+	if rec.OnTape() {
+		err := archive.Request{
+			FS: a.fs, Store: a.store, Key: key, Rec: rec,
+			Mount: a.cfg.Mount, Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
+			UID: a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
+			HotPool: a.cfg.HotPool, ColdPool: a.cfg.ColdPool,
+			Client: a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
+		}.Do(ctx)
+		if err != nil {
+			a.log.Warn("archive", "path", rec.Path, "err", err)
+			a.release(ctx, key, rec, err)
+			return
+		}
+		a.log.Info("archived", "path", rec.Path, "target", rec.Target, "recall", rec.RecallTo)
 		return
 	}
 	if rec.Promote() && a.cfg.HotPool == "" {
@@ -283,15 +344,20 @@ func (a *Agent) release(ctx context.Context, key string, rec record.File, cause 
 	if err != nil {
 		return
 	}
-	if cur.State == record.StateCold || cur.State == record.StatePromoted || (cur.Fence != "" && cur.Fence != rec.Fence) {
+	if cur.State == record.StateCold || cur.State == record.StatePromoted || cur.State == record.StateArchived || (cur.Fence != "" && cur.Fence != rec.Fence) {
 		return
 	}
 	now := time.Now()
 	requeue := func() {
 		cur.State = cur.QueueState()
-		if cur.Promote() {
+		switch {
+		case cur.ToArchive():
+			cur.Tier = "disk"
+		case cur.ToRecall():
+			cur.Tier = "archive"
+		case cur.Promote():
 			cur.Tier = "cold"
-		} else {
+		default:
 			cur.Tier = "hot"
 		}
 		cur.NotBefore = now.Add(backoff(cur.Attempts, cause)).UnixNano()
@@ -385,6 +451,20 @@ func (a *Agent) sweep(ctx context.Context) {
 			if rec.LeaseUntil >= now {
 				continue
 			}
+			if rec.OnTape() {
+				rec.State = rec.QueueState()
+				rec.Owner = ""
+				rec.Fence = ""
+				rec.LeaseUntil = 0
+				buf, err := rec.Marshal()
+				if err != nil {
+					continue
+				}
+				if _, err := a.store.CAS(ctx, kv.Key, buf, kv.Rev); err == nil {
+					a.enqueue(kv.Key)
+				}
+				continue
+			}
 			next, err := migrate.Recover(a.fs, a.cfg.TempDir, a.cfg.HoldDir, rec)
 			if err != nil {
 				continue
@@ -408,7 +488,7 @@ func (a *Agent) sweep(ctx context.Context) {
 				continue
 			}
 			_, _ = a.store.CAS(ctx, kv.Key, buf, kv.Rev)
-		case record.StateHot, record.StatePromote:
+		case record.StateHot, record.StatePromote, record.StateArchive, record.StateRecall:
 			a.enqueue(kv.Key)
 		}
 	}
@@ -473,10 +553,14 @@ func (a *Agent) runScan(ctx context.Context) {
 		a.log.Warn("reconcile promotes nothing until hot_pool is set")
 	}
 	queued := 0
-	err := scan.Walk(ctx, a.fs, a.store, a.cfg.Mount, set.Stamp(full),
+	stamp := set.Stamp(full)
+	if a.cfg.Policy.Archive.Enabled || a.cfg.Archive.Endpoint != "" {
+		stamp += a.cfg.ArchiveRule().Stamp()
+	}
+	err := scan.Walk(ctx, a.fs, a.store, a.cfg.Mount, stamp,
 		func(path string) bool { return under(tiering, path) },
 		func(path string, info fsys.Info) bool {
-			if reconcile {
+			if reconcile || a.cfg.Policy.Archive.Enabled || a.cfg.Archive.Endpoint != "" {
 				return true
 			}
 			return set.Match(a.meta(path, info), now)
@@ -504,8 +588,13 @@ func (a *Agent) meta(path string, info fsys.Info) policy.Meta {
 // consider queues a move when reconcile is on and the layout pool disagrees
 // with the offline policy. Otherwise it queues a demotion for a match.
 func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info fsys.Info, now time.Time, full bool) bool {
-	wantCold := set.Match(a.meta(path, info), now)
 	c := probe.Candidate{Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size}
+	if a.cfg.Archive.Endpoint != "" {
+		if to, recall, ok := a.tapeAction(path, info, now); ok {
+			return a.queueTape(ctx, c, to, recall)
+		}
+	}
+	wantCold := set.Match(a.meta(path, info), now)
 	if !a.cfg.Policy.Offline.Reconcile {
 		if !wantCold {
 			return false
@@ -548,6 +637,113 @@ func (a *Agent) layoutTier(path string) (onCold, known bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// tapeAction reports a tape copy or a recall. An archived file is not
+// demoted or promoted by the pool policy.
+func (a *Agent) tapeAction(path string, info fsys.Info, now time.Time) (to, recall string, ok bool) {
+	if archive.OnTape(a.fs, path) {
+		if dest, yes := archive.RecallTo(a.fs, path); yes {
+			return record.TargetRecall, dest, true
+		}
+		return "", "", false
+	}
+	if archive.Requested(a.fs, path) {
+		return record.TargetArchive, "", true
+	}
+	if !a.cfg.Policy.Archive.Enabled {
+		return "", "", false
+	}
+	if len(a.cfg.Policy.HotExtensions) > 0 &&
+		!(policy.Set{Hot: a.cfg.Policy.HotExtensions}).Match(policy.Meta{Name: filepath.Base(path), Size: 1}, now) {
+		return "", "", false
+	}
+	rel, err := filepath.Rel(a.cfg.Mount, path)
+	if err != nil {
+		return "", "", false
+	}
+	rule := a.cfg.ArchiveRule()
+	if rule.Match(rel, filepath.Base(path), info.Size, info.AccessTime, info.ModTime, now) {
+		return record.TargetArchive, "", true
+	}
+	return "", "", false
+}
+
+func (a *Agent) queueTape(ctx context.Context, c probe.Candidate, to, recall string) bool {
+	now := time.Now().UnixNano()
+	rec := record.File{
+		Path: c.Path, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
+		Seen: now, Target: to, RecallTo: recall, Force: true,
+	}
+	switch to {
+	case record.TargetArchive:
+		rec.State = record.StateArchive
+		rec.Tier = "disk"
+	case record.TargetRecall:
+		rec.State = record.StateRecall
+		rec.Tier = "archive"
+	default:
+		return false
+	}
+	buf, err := rec.Marshal()
+	if err != nil {
+		return false
+	}
+	key := record.FileKey(c.Dev, c.Inode)
+	if _, err := a.store.Create(ctx, key, buf); err == nil {
+		a.enqueue(key)
+		return true
+	} else if !errors.Is(err, store.ErrConflict) {
+		a.log.Warn("queue archive", "path", c.Path, "err", err)
+		return false
+	}
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		return false
+	}
+	cur, err := record.Unmarshal(raw)
+	if err != nil {
+		return false
+	}
+	switch cur.State {
+	case record.StateClaimed, record.StateMigrating:
+		return false
+	case record.StateArchive:
+		if to == record.TargetArchive {
+			return false
+		}
+	case record.StateRecall:
+		if to == record.TargetRecall && cur.RecallTo == recall {
+			return false
+		}
+	case record.StateArchived:
+		if to != record.TargetRecall {
+			return false
+		}
+	}
+	cur.Path = rec.Path
+	cur.Size = rec.Size
+	cur.Seen = now
+	cur.Target = rec.Target
+	cur.RecallTo = rec.RecallTo
+	cur.Force = true
+	cur.State = rec.State
+	cur.Tier = rec.Tier
+	cur.Owner = ""
+	cur.Fence = ""
+	cur.LeaseUntil = 0
+	cur.Attempts = 0
+	cur.NotBefore = 0
+	cur.LastError = ""
+	buf, err = cur.Marshal()
+	if err != nil {
+		return false
+	}
+	if _, err := a.store.CAS(ctx, key, buf, rev); err != nil {
+		return false
+	}
+	a.enqueue(key)
+	return true
 }
 
 func (a *Agent) queueDirected(ctx context.Context, c probe.Candidate, to string) bool {
@@ -855,7 +1051,12 @@ func claimable(rec record.File, now time.Time) bool {
 	if rec.NotBefore > now.UnixNano() {
 		return false
 	}
-	return rec.State == record.StateHot || rec.State == record.StatePromote || rec.State == ""
+	switch rec.State {
+	case record.StateHot, record.StatePromote, record.StateArchive, record.StateRecall, "":
+		return true
+	default:
+		return false
+	}
 }
 
 func preferred(self string, live []string, ino uint64, seen, now time.Time, orphan time.Duration) bool {

@@ -22,6 +22,8 @@ type inode struct {
 	dir       bool
 	atime     time.Time
 	xattr     map[string]string
+	uid       int
+	gid       int
 }
 
 // Mem is an in-memory filesystem with rename, hardlink, and immutable.
@@ -121,7 +123,7 @@ func (m *Mem) Stat(path string) (Info, error) {
 	}
 	info := Info{
 		Size: int64(len(ino.data)), ModTime: ino.mtime, AccessTime: ino.atime,
-		Inode: ino.id, Dev: ino.dev, Mode: ino.mode,
+		Inode: ino.id, Dev: ino.dev, Mode: ino.mode, Uid: ino.uid, Gid: ino.gid,
 	}
 	if ino.dir {
 		info.Mode |= os.ModeDir
@@ -313,25 +315,71 @@ func (m *Mem) SetTimes(path string, atime, mtime time.Time) {
 	ino.mtime = mtime
 }
 
-// SetXattr stores an extended attribute on an existing node.
-func (m *Mem) SetXattr(path, name, val string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	ino := m.nodes[path]
-	if ino == nil {
-		return
-	}
-	if ino.xattr == nil {
-		ino.xattr = make(map[string]string)
-	}
-	ino.xattr[name] = val
-}
-
 // SetUsage fixes the numbers returned by Usage.
 func (m *Mem) SetUsage(total, avail uint64) {
 	m.mu.Lock()
 	m.total, m.avail = total, avail
 	m.mu.Unlock()
+}
+
+func (m *Mem) SetXattr(path, name, val string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return os.ErrNotExist
+	}
+	if ino.xattr == nil {
+		ino.xattr = make(map[string]string)
+	}
+	ino.xattr[name] = val
+	return nil
+}
+
+func (m *Mem) RemoveXattr(path, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return os.ErrNotExist
+	}
+	delete(ino.xattr, name)
+	return nil
+}
+
+func (m *Mem) XattrBytes(path, name string) ([]byte, error) {
+	s, err := m.Xattr(path, name)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(s), nil
+}
+
+func (m *Mem) SetXattrBytes(path, name string, val []byte) error {
+	return m.SetXattr(path, name, string(val))
+}
+
+func (m *Mem) Chown(path string, uid, gid int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return os.ErrNotExist
+	}
+	ino.uid = uid
+	ino.gid = gid
+	return nil
+}
+
+func (m *Mem) Chmod(path string, mode os.FileMode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return os.ErrNotExist
+	}
+	ino.mode = (ino.mode & os.ModeType) | mode.Perm()
+	return nil
 }
 
 func (m *Mem) Xattr(path, name string) (string, error) {

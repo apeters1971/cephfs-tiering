@@ -14,17 +14,23 @@ import (
 )
 
 var (
-	// ErrTarget is returned when the destination is not hot or cold.
-	ErrTarget = errors.New("target must be hot or cold")
+	// ErrTarget is returned when the destination is not a known tier.
+	ErrTarget = errors.New("target must be performance, capacity, or archive")
 	// ErrInProgress is returned when a gateway already holds the file.
 	ErrInProgress = errors.New("migration in progress")
 )
 
 // Queue writes a forced migration record for path.
-// to is "cold" (demote) or "hot" (promote). seen should already be old
-// enough that min_idle does not hold the file.
-func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to string, seen time.Time) (string, error) {
-	if to != record.TargetHot && to != record.TargetCold {
+// to is hot, cold, archive, or recall. recallTo is performance or capacity
+// when to is recall. seen should already be old enough that min_idle does
+// not hold the file.
+func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to, recallTo string, seen time.Time) (string, error) {
+	switch to {
+	case record.TargetHot, record.TargetCold, record.TargetArchive, record.TargetRecall:
+	default:
+		return "", ErrTarget
+	}
+	if to == record.TargetRecall && recallTo != "performance" && recallTo != "capacity" {
 		return "", ErrTarget
 	}
 	if !info.Mode.IsRegular() {
@@ -33,7 +39,7 @@ func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to 
 	key := record.FileKey(info.Dev, info.Inode)
 	rec := record.File{
 		Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size,
-		MTime: info.ModTime.UnixNano(), Target: to, Force: true,
+		MTime: info.ModTime.UnixNano(), Target: to, RecallTo: recallTo, Force: true,
 		Seen: seen.UnixNano(),
 	}
 	applyDirection(&rec)
@@ -64,6 +70,7 @@ func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to 
 	cur.Size = rec.Size
 	cur.MTime = rec.MTime
 	cur.Target = to
+	cur.RecallTo = recallTo
 	cur.Force = true
 	cur.Seen = rec.Seen
 	cur.Owner = ""
@@ -84,12 +91,19 @@ func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to 
 }
 
 func applyDirection(rec *record.File) {
-	if rec.Target == record.TargetHot {
+	switch rec.Target {
+	case record.TargetHot:
 		rec.State = record.StatePromote
 		rec.Tier = "cold"
-		return
+	case record.TargetArchive:
+		rec.State = record.StateArchive
+		rec.Tier = "disk"
+	case record.TargetRecall:
+		rec.State = record.StateRecall
+		rec.Tier = "archive"
+	default:
+		rec.Target = record.TargetCold
+		rec.State = record.StateHot
+		rec.Tier = "hot"
 	}
-	rec.Target = record.TargetCold
-	rec.State = record.StateHot
-	rec.Tier = "hot"
 }

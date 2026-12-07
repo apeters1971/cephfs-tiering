@@ -14,6 +14,10 @@ import (
 // already encode the size of a C long for this architecture.
 const fsImmutable = 0x10
 
+func absentXattr(err error) bool {
+	return err == unix.ENODATA
+}
+
 func (OS) SetImmutable(path string, on bool) error {
 	f, err := os.Open(path)
 	if err != nil {
