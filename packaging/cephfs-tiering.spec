@@ -35,7 +35,10 @@ write that lands in the gap can be restored.
 %build
 export PATH="%{_build_path}"
 export CGO_ENABLED=0
-export GOFLAGS=-mod=readonly
+# The build tree sits inside the git checkout. Go walks up to it and asks
+# git for a stamp, which fails when the checkout has another owner. The
+# package release already carries the revision.
+export GOFLAGS="-mod=readonly -buildvcs=false"
 make build
 make bpf
 
