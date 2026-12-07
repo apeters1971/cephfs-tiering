@@ -9,11 +9,12 @@ Two paths select files for the disk pools. Both write the same record into a sha
 A new file is created on the performance pool. It moves to capacity while it is still a normal file, and to archive only through the tape path. Recall writes the bytes back and restores the saved owner, mode, and ACL.
 
 ```mermaid
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
 flowchart TB
   nfs[NFS create and close] --> perf
-  perf[Performance / hot / hot_pool]
-  cap[Capacity / warm / cold_pool]
-  arch[Archive / cold / XRootD]
+  perf[Performance - hot - hot_pool]
+  cap[Capacity - warm - cold_pool]
+  arch[Archive - cold - XRootD]
   perf -->|demote| cap
   cap -->|promote| perf
   perf -->|archive| arch
