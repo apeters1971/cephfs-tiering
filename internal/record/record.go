@@ -76,6 +76,23 @@ func FileKey(vol int, ino uint64) string {
 	return fmt.Sprintf("file.%d.%d", vol, ino)
 }
 
+// ValidFence reports whether fence is a single hex path segment. A record
+// from the shared store is joined onto the scratch directory, so a value
+// with a slash or ".." would leave that directory.
+func ValidFence(fence string) bool {
+	if fence == "" || len(fence) > 64 {
+		return false
+	}
+	for _, c := range fence {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func GatewayKey(id string) string {
 	return "gw." + id
 }

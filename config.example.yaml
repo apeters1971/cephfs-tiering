@@ -134,6 +134,13 @@ global:
 nats:
   listen: 127.0.0.1
   port: 4222
+  # Shared by every gateway. The cluster port requires this, and TLS.
+  # Replace the password. The certificate's DNS name is this gateway's hostname.
+  user: cephfs-tiering
+  password: replace-this-secret
+  tls_cert: /etc/cephfs-tiering/nats.crt
+  tls_key: /etc/cephfs-tiering/nats.key
+  tls_ca: /etc/cephfs-tiering/nats-ca.crt
   cluster_name: cephfs-tiering
   # host:port the other gateways dial for THIS node's cluster route.
   # ${hostname} is filled on each gateway, so this file is the same everywhere.

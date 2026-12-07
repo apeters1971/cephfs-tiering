@@ -333,6 +333,18 @@ func TestSealIgnoresForgedIdentity(t *testing.T) {
 	}
 }
 
+func TestStoredTapeURLMustStayOnTheEndpoint(t *testing.T) {
+	if !underEndpoint("root://eos:1094", "root://eos:1094//tape/a") {
+		t.Fatal("path below the endpoint")
+	}
+	if underEndpoint("root://eos:1094", "root://evil//tape/a") {
+		t.Fatal("a different host was accepted")
+	}
+	if underEndpoint("root://eos:1094", "root://eos:1094.evil//tape/a") {
+		t.Fatal("a host prefix was accepted")
+	}
+}
+
 func TestXrdcpComparesChecksums(t *testing.T) {
 	got := strings.Join(Xrdcp{Checksum: "adler32"}.args("a", "b"), " ")
 	if got != "-f --cksum adler32:source a b" {

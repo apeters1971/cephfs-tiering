@@ -668,7 +668,9 @@ func (a *Agent) sweep(ctx context.Context) {
 				continue
 			}
 			_, hold := a.cfg.Scratch(vol)
-			_ = a.fs.Remove(filepath.Join(hold, rec.Fence+".hold"))
+			if record.ValidFence(rec.Fence) {
+				_ = a.fs.Remove(filepath.Join(hold, rec.Fence+".hold"))
+			}
 			rec.Fence = ""
 			buf, err := rec.Marshal()
 			if err != nil {

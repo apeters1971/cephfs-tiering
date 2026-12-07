@@ -71,6 +71,15 @@ func readAll(t *testing.T, fs *fsys.Mem, path string) string {
 	return string(b)
 }
 
+func TestDoRejectsAFenceThatLeavesTheScratchDir(t *testing.T) {
+	_, _, rec, d := setup(t)
+	rec.Fence = "../outside"
+	_, _, err := Do(context.Background(), d, rec, 1)
+	if !errors.Is(err, ErrSkip) {
+		t.Fatalf("err %v", err)
+	}
+}
+
 func TestDoPublishesColdFile(t *testing.T) {
 	fs, st, rec, d := setup(t)
 	out, _, err := Do(context.Background(), d, rec, 1)

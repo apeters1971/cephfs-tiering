@@ -5,7 +5,7 @@ package fsys
 import (
 	"errors"
 	"fmt"
-	"os"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -20,7 +20,7 @@ func absentXattr(err error) bool {
 }
 
 func (OS) SetImmutable(path string, on bool) error {
-	f, err := os.Open(path)
+	f, err := openNoFollow(path, unix.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -64,5 +64,24 @@ func setDirLayout(dir, pool string) error {
 }
 
 func setxattr(path, name, value string) error {
-	return unix.Setxattr(path, name, []byte(value), 0)
+	return withFD(path, func(fd int) error {
+		return fsetxattr(fd, name, []byte(value))
+	})
+}
+
+func linkFd(fd int, newpath string) error {
+	// AT_EMPTY_PATH links the inode the descriptor refers to, not whatever
+	// the path names now. It needs CAP_DAC_READ_SEARCH, which the service
+	// has because it runs as root.
+	return unix.Linkat(fd, "", unix.AT_FDCWD, newpath, unix.AT_EMPTY_PATH)
+}
+
+func setTimes(fd int, atime, mtime time.Time) error {
+	ts := []unix.Timespec{
+		unix.NsecToTimespec(atime.UnixNano()),
+		unix.NsecToTimespec(mtime.UnixNano()),
+	}
+	// The empty path with AT_EMPTY_PATH names the inode behind fd, so a
+	// symlink swapped in after the open is not the file whose times change.
+	return unix.UtimesNanoAt(fd, "", ts, unix.AT_EMPTY_PATH)
 }

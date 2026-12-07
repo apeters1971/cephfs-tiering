@@ -16,6 +16,16 @@ import (
 	"cephfs-tiering/internal/store/natsstore"
 )
 
+// Auth is the shared client and route credential. Cert, Key, and CA turn on
+// mutual TLS. All three are set together, or none are.
+type Auth struct {
+	User     string
+	Password string
+	Cert     string
+	Key      string
+	CA       string
+}
+
 // Options starts one embedded server. Leave Peers empty for a single node.
 // Peers is every gateway's cluster URL, including this node. Advertise is
 // this node's host:port as the others dial it.
@@ -29,6 +39,7 @@ type Options struct {
 	StoreDir  string
 	Memory    bool
 	Quiet     bool
+	Auth      Auth
 }
 
 // Running is a server plus the shared bucket.
@@ -80,6 +91,24 @@ func Start(ctx context.Context, opt Options) (*Running, error) {
 		NoLog:      opt.Quiet,
 		JetStream:  true,
 		StoreDir:   opt.StoreDir,
+		Username:   opt.Auth.User,
+		Password:   opt.Auth.Password,
+	}
+	if opt.Auth.Cert != "" {
+		tlsCfg, err := server.GenTLSConfig(&server.TLSConfigOpts{
+			CertFile: opt.Auth.Cert,
+			KeyFile:  opt.Auth.Key,
+			CaFile:   opt.Auth.CA,
+			Verify:   true,
+			Timeout:  2,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("nats tls: %w", err)
+		}
+		tlsCfg.RootCAs = tlsCfg.ClientCAs
+		sopts.TLSConfig = tlsCfg
+		sopts.TLSVerify = true
+		sopts.TLSTimeout = 2
 	}
 	replicas := 1
 	if opt.Advertise != "" && len(opt.Peers) >= 2 {
@@ -100,14 +129,24 @@ func Start(ctx context.Context, opt Options) (*Running, error) {
 			if err != nil {
 				return nil, fmt.Errorf("peer %s: %w", peer, err)
 			}
+			if opt.Auth.User != "" {
+				u.User = url.UserPassword(opt.Auth.User, opt.Auth.Password)
+			}
 			routes = append(routes, u)
 		}
-		sopts.Cluster = server.ClusterOpts{
+		cluster := server.ClusterOpts{
 			Name:      opt.Name,
 			Host:      "0.0.0.0",
 			Port:      port,
 			Advertise: opt.Advertise,
+			Username:  opt.Auth.User,
+			Password:  opt.Auth.Password,
 		}
+		if sopts.TLSConfig != nil {
+			cluster.TLSConfig = sopts.TLSConfig.Clone()
+			cluster.TLSTimeout = 2
+		}
+		sopts.Cluster = cluster
 		sopts.Routes = routes
 		replicas = Replicas(len(opt.Peers))
 	}
@@ -122,7 +161,13 @@ func Start(ctx context.Context, opt Options) (*Running, error) {
 		return nil, fmt.Errorf("nats did not become ready")
 	}
 	addr := ns.Addr().String()
-	nc, err := nats.Connect("nats://"+addr, nats.Name("cephfs-tiering-"+opt.NodeID))
+	dial, err := dialOptions(opt.Auth, serverName(opt.Advertise))
+	if err != nil {
+		ns.Shutdown()
+		ns.WaitForShutdown()
+		return nil, err
+	}
+	nc, err := nats.Connect("nats://"+addr, dial...)
 	if err != nil {
 		ns.Shutdown()
 		ns.WaitForShutdown()
@@ -139,8 +184,12 @@ func Start(ctx context.Context, opt Options) (*Running, error) {
 }
 
 // Connect opens the bucket on an already running server.
-func Connect(ctx context.Context, rawURL string) (store.Store, *nats.Conn, error) {
-	nc, err := nats.Connect(rawURL, nats.Name("cephfs-tiering"))
+func Connect(ctx context.Context, rawURL string, auth Auth) (store.Store, *nats.Conn, error) {
+	dial, err := dialOptions(auth, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	nc, err := nats.Connect(rawURL, dial...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -150,6 +199,40 @@ func Connect(ctx context.Context, rawURL string) (store.Store, *nats.Conn, error
 		return nil, nil, err
 	}
 	return st, nc, nil
+}
+
+func serverName(advertise string) string {
+	host, _, err := net.SplitHostPort(advertise)
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
+// dialOptions presents the shared password and, when configured, the client
+// certificate. serverName is the name on the certificate when the dial
+// address is a loopback and would not match it.
+func dialOptions(auth Auth, name string) ([]nats.Option, error) {
+	opts := []nats.Option{nats.Name("cephfs-tiering")}
+	if auth.User != "" || auth.Password != "" {
+		opts = append(opts, nats.UserInfo(auth.User, auth.Password))
+	}
+	if auth.Cert == "" {
+		return opts, nil
+	}
+	cfg, err := server.GenTLSConfig(&server.TLSConfigOpts{
+		CertFile: auth.Cert,
+		KeyFile:  auth.Key,
+		CaFile:   auth.CA,
+		Verify:   true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("nats tls: %w", err)
+	}
+	client := cfg.Clone()
+	client.RootCAs = cfg.ClientCAs
+	client.ServerName = name
+	return append(opts, nats.Secure(client)), nil
 }
 
 func sameHost(peer, advertise string) bool {

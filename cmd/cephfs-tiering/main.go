@@ -80,6 +80,7 @@ func run(args []string) {
 		Advertise: cfg.NATS.ClusterAdvertise,
 		Peers:     cfg.NATS.Peers,
 		StoreDir:  cfg.NATS.StoreDir,
+		Auth:      natsAuth(cfg),
 	})
 	if err != nil {
 		log.Error("nats", "err", err)
@@ -121,7 +122,7 @@ func status(args []string) {
 	cfg := load(args)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	st, nc, err := cluster.Connect(ctx, cfg.ClientURL())
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect %s: %v\n", cfg.ClientURL(), err)
 		os.Exit(1)
@@ -230,7 +231,7 @@ func inject(configPath, path, to string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	st, nc, err := cluster.Connect(ctx, cfg.ClientURL())
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -243,6 +244,13 @@ func inject(configPath, path, to string) {
 		os.Exit(1)
 	}
 	fmt.Printf("queued %s -> %s (%s)\n", path, to, key)
+}
+
+func natsAuth(cfg config.Config) cluster.Auth {
+	return cluster.Auth{
+		User: cfg.NATS.User, Password: cfg.NATS.Password,
+		Cert: cfg.NATS.TLSCert, Key: cfg.NATS.TLSKey, CA: cfg.NATS.TLSCA,
+	}
 }
 
 func load(args []string) config.Config {

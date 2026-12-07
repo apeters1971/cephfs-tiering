@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nats-io/nats.go"
+
 	"cephfs-tiering/internal/store"
 )
 
@@ -49,5 +51,26 @@ func TestEmbeddedKV(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].Key != "file.1.2" {
 		t.Fatalf("list %+v", list)
+	}
+}
+
+func TestPasswordRejectsAnAnonymousClient(t *testing.T) {
+	r, err := Start(context.Background(), Options{
+		NodeID:   "gw1",
+		Listen:   "127.0.0.1",
+		Port:     -1,
+		StoreDir: t.TempDir(),
+		Memory:   true,
+		Quiet:    true,
+		Auth:     Auth{User: "cephfs-tiering", Password: "secret-secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	nc, err := nats.Connect(r.NC.ConnectedUrl())
+	if err == nil {
+		nc.Close()
+		t.Fatal("anonymous client was accepted")
 	}
 }

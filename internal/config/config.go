@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -88,6 +89,14 @@ type NATSConfig struct {
 	ClusterAdvertise string   `yaml:"cluster_advertise"`
 	StoreDir         string   `yaml:"store_dir"`
 	Peers            []string `yaml:"peers"`
+	// User and Password are required on every gateway once the client port
+	// is not loopback-only or peers lists a cluster. TLSCert, TLSKey, and
+	// TLSCA are the mutual-TLS files for that same case.
+	User     string `yaml:"user"`
+	Password string `yaml:"password"`
+	TLSCert  string `yaml:"tls_cert"`
+	TLSKey   string `yaml:"tls_key"`
+	TLSCA    string `yaml:"tls_ca"`
 }
 
 // PolicyConfig selects files for the close path, the fullness trigger, and
@@ -453,6 +462,14 @@ func (c Config) Validate() error {
 	if len(c.NATS.Peers) >= 2 && c.NATS.ClusterAdvertise == "" {
 		return fmt.Errorf("cluster_advertise is required when peers are set")
 	}
+	if c.natsExposed() {
+		if c.NATS.User == "" || c.NATS.Password == "" {
+			return fmt.Errorf("nats.user and nats.password are required when the client port or the cluster is reachable")
+		}
+		if c.NATS.TLSCert == "" || c.NATS.TLSKey == "" || c.NATS.TLSCA == "" {
+			return fmt.Errorf("nats.tls_cert, nats.tls_key, and nats.tls_ca are required when the client port or the cluster is reachable")
+		}
+	}
 	if c.Gateway.MaxTasks < 1 {
 		return fmt.Errorf("gateway.max_tasks must be at least 1")
 	}
@@ -548,6 +565,19 @@ func (c Config) outsideVolumes(path string) bool {
 		}
 	}
 	return true
+}
+
+// natsExposed reports whether a client off this machine can open a NATS port.
+func (c Config) natsExposed() bool {
+	if len(c.NATS.Peers) >= 2 {
+		return true
+	}
+	host := c.NATS.Listen
+	if host == "" || host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }
 
 // ClientURL is the local NATS client address used by status and enqueue.

@@ -26,25 +26,30 @@ import (
 )
 
 const (
-	// XattrArchive requests a copy to tape. The scan removes it after the seal.
+	// XattrArchive requests a copy to tape. The file owner sets it.
+	// The scan removes it after the seal.
 	XattrArchive = "user.cephfs.tier.archive"
 	// XattrRecall requests a pull back. Its value is performance, hot,
-	// capacity, or warm. The scan removes it after the file is restored.
+	// capacity, or warm. The file owner sets it. The scan removes it
+	// after the file is restored.
 	XattrRecall = "user.cephfs.tier.recall"
-	XattrState  = "user.cephfs.tier.state"
-	XattrUID    = "user.cephfs.tier.uid"
-	XattrGID    = "user.cephfs.tier.gid"
-	XattrMode   = "user.cephfs.tier.mode"
-	XattrACL    = "user.cephfs.tier.acl"
-	XattrSize   = "user.cephfs.tier.size"
-	XattrCopied = "user.cephfs.tier.copied"
+	// The names below are in the trusted namespace. Only root can read or
+	// write them, so the file owner cannot choose the identity a recall
+	// restores or the URL the bytes are fetched from.
+	XattrState  = "trusted.cephfs.tier.state"
+	XattrUID    = "trusted.cephfs.tier.uid"
+	XattrGID    = "trusted.cephfs.tier.gid"
+	XattrMode   = "trusted.cephfs.tier.mode"
+	XattrACL    = "trusted.cephfs.tier.acl"
+	XattrSize   = "trusted.cephfs.tier.size"
+	XattrCopied = "trusted.cephfs.tier.copied"
 	// XattrMTime and XattrATime keep the times, in Unix nanoseconds, that
 	// the truncate and the recall overwrite.
-	XattrMTime = "user.cephfs.tier.mtime"
-	XattrATime = "user.cephfs.tier.atime"
+	XattrMTime = "trusted.cephfs.tier.mtime"
+	XattrATime = "trusted.cephfs.tier.atime"
 	// XattrRemote is the tape URL the bytes went to. A recall reads it
 	// rather than recomputing it from the current config.
-	XattrRemote = "user.cephfs.tier.remote"
+	XattrRemote = "trusted.cephfs.tier.remote"
 	posixACL    = "system.posix_acl_access"
 	stateOn     = "archive"
 )
@@ -329,8 +334,8 @@ func (r Request) seal(ctx context.Context) error {
 			return err
 		}
 	}
-	// The owner can write user.* xattrs, so seal xattrs on a file this
-	// service has not locked down are stale or forged.
+	// Drop a previous attempt's attributes. They are trusted only once
+	// the inode is owned by the archive account with mode 000.
 	r.clearSeal()
 	remote, err := r.remote()
 	if err != nil {
@@ -347,12 +352,19 @@ func (r Request) seal(ctx context.Context) error {
 	} else if !unchanged(info, after) {
 		return migrate.ErrUnstable
 	}
-	if err := r.saveIdentity(info, remote); err != nil {
-		r.clearSeal()
+	var acl []byte
+	if raw, err := r.FS.XattrBytes(path, posixACL); err == nil && len(raw) > 0 {
+		acl = append([]byte(nil), raw...)
+	}
+	// Take the file away before writing the identity. trusted.* is already
+	// root-only; doing it after the chown means a crash leaves those
+	// attributes only on an inode the owner can no longer change.
+	if err := r.lockDown(); err != nil {
 		return err
 	}
-	if err := r.lockDown(); err != nil {
-		_ = r.unseal()
+	if err := r.saveIdentity(info, remote, acl); err != nil {
+		_ = r.putBack(info, acl)
+		r.clearSeal()
 		return err
 	}
 	if r.busy(ctx, info) {
@@ -387,6 +399,37 @@ func (r Request) sealed() error {
 	return nil
 }
 
+// putBack returns a locked-down file to the owner from the stat taken
+// before the seal, when the trusted attributes were not written.
+func (r Request) putBack(info fsys.Info, acl []byte) error {
+	path := r.Rec.Path
+	if len(acl) > 0 {
+		if err := r.FS.SetXattrBytes(path, posixACL, acl); err != nil {
+			return err
+		}
+	}
+	if err := r.FS.Chown(path, info.Uid, info.Gid); err != nil {
+		return err
+	}
+	if err := r.FS.Chmod(path, info.Mode); err != nil {
+		return err
+	}
+	if info.AccessTime.IsZero() || info.ModTime.IsZero() {
+		return nil
+	}
+	return r.FS.Chtimes(path, info.AccessTime, info.ModTime)
+}
+
+// underEndpoint reports whether remote is the configured endpoint or a
+// path below it. A stored URL that points somewhere else is ignored.
+func underEndpoint(endpoint, remote string) bool {
+	endpoint = strings.TrimRight(endpoint, "/")
+	if endpoint == "" || !strings.Contains(endpoint, "://") || remote == "" {
+		return false
+	}
+	return remote == endpoint || strings.HasPrefix(remote, endpoint+"/")
+}
+
 // unseal gives a file that was locked down but not truncated back to its
 // owner.
 func (r Request) unseal() error {
@@ -413,9 +456,9 @@ func unchanged(a, b fsys.Info) bool {
 	return a.Inode == b.Inode && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
 }
 
-func (r Request) saveIdentity(info fsys.Info, remote string) error {
+func (r Request) saveIdentity(info fsys.Info, remote string, acl []byte) error {
 	path := r.Rec.Path
-	if acl, err := r.FS.XattrBytes(path, posixACL); err == nil && len(acl) > 0 {
+	if len(acl) > 0 {
 		if err := r.FS.SetXattr(path, XattrACL, base64.StdEncoding.EncodeToString(acl)); err != nil {
 			return err
 		}
@@ -490,7 +533,7 @@ func (r Request) restore(ctx context.Context) error {
 		return fmt.Errorf("%w: %s carries the archive marker but was not sealed by this service", migrate.ErrSkip, path)
 	}
 	remote, err := r.FS.Xattr(path, XattrRemote)
-	if err != nil || remote == "" {
+	if err != nil || !underEndpoint(r.Endpoint, remote) {
 		if remote, err = r.remote(); err != nil {
 			return err
 		}

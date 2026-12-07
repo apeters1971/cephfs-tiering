@@ -38,19 +38,19 @@ func (OS) Stat(path string) (Info, error) {
 }
 
 func (OS) Open(path string) (io.ReadCloser, error) {
-	return os.Open(path)
+	return openNoFollow(path, unix.O_RDONLY)
 }
 
 func (o OS) Create(path string) (File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	return osFile{f}, nil
+	return osFile{os.NewFile(uintptr(fd), path)}, nil
 }
 
 func (OS) OpenWrite(path string) (File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_TRUNC, 0o644)
+	f, err := openNoFollow(path, unix.O_RDWR|unix.O_TRUNC)
 	if err != nil {
 		return nil, err
 	}
@@ -61,14 +61,21 @@ func (OS) SetLayoutPool(path, pool string) error {
 	return setFileLayout(path, pool)
 }
 
-func (OS) Link(oldpath, newpath string) error { return os.Link(oldpath, newpath) }
+func (OS) Link(oldpath, newpath string) error {
+	f, err := openNoFollow(oldpath, unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return linkFd(int(f.Fd()), newpath)
+}
 
 func (OS) Rename(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
 
 func (OS) Remove(path string) error { return os.Remove(path) }
 
 func (OS) Lock(path string) (func() error, error) {
-	f, err := os.Open(path)
+	f, err := openNoFollow(path, unix.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +93,7 @@ func (OS) Lock(path string) (func() error, error) {
 }
 
 func (OS) SyncDir(path string) error {
-	d, err := os.Open(path)
+	d, err := openNoFollow(path, unix.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -131,83 +138,128 @@ func (OS) EnsureNoBackup(dir string) error {
 }
 
 func (OS) SetXattr(path, name, val string) error {
-	return unix.Setxattr(path, name, []byte(val), 0)
+	return (OS{}).SetXattrBytes(path, name, []byte(val))
 }
 
 func (OS) RemoveXattr(path, name string) error {
-	err := unix.Removexattr(path, name)
-	if err == nil || absentXattr(err) {
-		return nil
-	}
-	return err
+	return withFD(path, func(fd int) error {
+		err := fremovexattr(fd, name)
+		if err == nil || absentXattr(err) {
+			return nil
+		}
+		return err
+	})
 }
 
 func (OS) XattrBytes(path, name string) ([]byte, error) {
-	n, err := unix.Getxattr(path, name, nil)
+	var out []byte
+	err := withFD(path, func(fd int) error {
+		buf, err := fgetxattr(fd, name)
+		out = buf
+		return err
+	})
+	return out, err
+}
+
+func (OS) SetXattrBytes(path, name string, val []byte) error {
+	return withFD(path, func(fd int) error {
+		return fsetxattr(fd, name, val)
+	})
+}
+
+func (OS) Chown(path string, uid, gid int) error {
+	return withFD(path, func(fd int) error {
+		return unix.Fchown(fd, uid, gid)
+	})
+}
+
+func (OS) Chmod(path string, mode os.FileMode) error {
+	return withFD(path, func(fd int) error {
+		return unix.Fchmod(fd, uint32(mode&modeBits))
+	})
+}
+
+func (OS) Chtimes(path string, atime, mtime time.Time) error {
+	return withFD(path, func(fd int) error {
+		return setTimes(fd, atime, mtime)
+	})
+}
+
+func (OS) ListXattr(path string) ([]string, error) {
+	var names []string
+	err := withFD(path, func(fd int) error {
+		buf, err := flistxattr(fd)
+		if err != nil || len(buf) == 0 {
+			return err
+		}
+		for _, name := range strings.Split(string(buf), "\x00") {
+			if name != "" {
+				names = append(names, name)
+			}
+		}
+		return nil
+	})
+	return names, err
+}
+
+func (OS) Xattr(path, name string) (string, error) {
+	buf, err := (OS{}).XattrBytes(path, name)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(buf), "\x00"), nil
+}
+
+// openNoFollow opens path and fails if the last component is a symlink.
+func openNoFollow(path string, flags int) (*os.File, error) {
+	fd, err := unix.Open(path, flags|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+func withFD(path string, fn func(fd int) error) error {
+	f, err := openNoFollow(path, unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return fn(int(f.Fd()))
+}
+
+func fsetxattr(fd int, name string, val []byte) error {
+	return unix.Fsetxattr(fd, name, val, 0)
+}
+
+func fgetxattr(fd int, name string) ([]byte, error) {
+	n, err := unix.Fgetxattr(fd, name, nil)
 	if err != nil {
 		return nil, err
 	}
 	buf := make([]byte, n)
-	n, err = unix.Getxattr(path, name, buf)
+	n, err = unix.Fgetxattr(fd, name, buf)
 	if err != nil {
 		return nil, err
 	}
 	return buf[:n], nil
 }
 
-func (OS) SetXattrBytes(path, name string, val []byte) error {
-	return unix.Setxattr(path, name, val, 0)
+func fremovexattr(fd int, name string) error {
+	return unix.Fremovexattr(fd, name)
 }
 
-func (OS) Chown(path string, uid, gid int) error {
-	return unix.Lchown(path, uid, gid)
-}
-
-func (OS) Chmod(path string, mode os.FileMode) error {
-	return os.Chmod(path, mode&modeBits)
-}
-
-func (OS) Chtimes(path string, atime, mtime time.Time) error {
-	return os.Chtimes(path, atime, mtime)
-}
-
-func (OS) ListXattr(path string) ([]string, error) {
-	n, err := unix.Llistxattr(path, nil)
-	if err != nil {
+func flistxattr(fd int) ([]byte, error) {
+	n, err := unix.Flistxattr(fd, nil)
+	if err != nil || n == 0 {
 		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
 	}
 	buf := make([]byte, n)
-	n, err = unix.Llistxattr(path, buf)
+	n, err = unix.Flistxattr(fd, buf)
 	if err != nil {
 		return nil, err
 	}
-	var names []string
-	for _, name := range strings.Split(string(buf[:n]), "\x00") {
-		if name != "" {
-			names = append(names, name)
-		}
-	}
-	return names, nil
-}
-
-func (OS) Xattr(path, name string) (string, error) {
-	buf := make([]byte, 256)
-	n, err := unix.Getxattr(path, name, buf)
-	if err == unix.ERANGE {
-		n, err = unix.Getxattr(path, name, nil)
-		if err != nil {
-			return "", err
-		}
-		buf = make([]byte, n)
-		n, err = unix.Getxattr(path, name, buf)
-	}
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimRight(string(buf[:n]), "\x00"), nil
+	return buf[:n], nil
 }
 
 func accessTime(st unix.Stat_t) time.Time {

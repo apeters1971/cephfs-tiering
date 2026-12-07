@@ -140,8 +140,13 @@ function bars(id, points, fail) {
     return `<i title="${when}: ${p.ok} done${fail ? ", " + p.fail + " failed" : ""}"><b style="height:${ok}%"></b><s style="height:${bad}%"></s></i>`;
   }).join("");
 }
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
 function row(path, kind, owner) {
-  return `<tr><td>${path}</td><td>${kind}</td><td>${owner}</td></tr>`;
+  return `<tr><td>${esc(path)}</td><td>${esc(kind)}</td><td>${esc(owner)}</td></tr>`;
 }
 async function tick() {
   const res = await fetch("/api/stats");

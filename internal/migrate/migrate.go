@@ -116,7 +116,7 @@ func (d Deps) sleep(ctx context.Context, dur time.Duration) error {
 // On success the stored record is cold, or promoted when the target is hot.
 // On failure the caller still owns the lease and should release it.
 func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, uint64, error) {
-	if rec.Path == "" || rec.Fence == "" || d.Key == "" {
+	if rec.Path == "" || !record.ValidFence(rec.Fence) || d.Key == "" {
 		return rec, 0, ErrSkip
 	}
 	src := rec.Path
@@ -534,6 +534,10 @@ func Recover(fs fsys.Ops, tempDir, holdDir string, rec record.File) (record.File
 		_ = fs.SetImmutable(rec.Path, false)
 	}
 	if rec.Fence == "" {
+		return releaseQueued(rec), nil
+	}
+	if !record.ValidFence(rec.Fence) {
+		rec.LastError = "fence was not a file name"
 		return releaseQueued(rec), nil
 	}
 	temp := filepath.Join(tempDir, rec.Fence+".tmp")
