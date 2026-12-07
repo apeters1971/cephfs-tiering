@@ -135,11 +135,93 @@ The byte limiter is a token bucket with one second of burst. The file limiter is
 
 ## Configuration
 
-`config.example.yaml` is a three-gateway example. `temp_dir` and `hold_dir` must be directories on `mount`; they default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. `node_id` is `[A-Za-z0-9_-]+`.
+One process handles one tree. `mount` is that tree's prefix: the probe marks it, the offline walk starts there, and the fullness check is `statfs` of that mount. Every file under the prefix is in scope, except `<mount>/.tiering`. A second CephFS mount is a second process with its own config, its own `node_id`, and its own NATS client and cluster ports. List both processes in `nats.peers` if they should share one bucket. They then count as two gateways for the rate split.
 
-`nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address (default `127.0.0.1:4222`). JetStream files live in `nats.store_dir` (default `/var/lib/cephfs-tiering/jetstream`).
+`temp_dir` and `hold_dir` must be directories on `mount`. They default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. `node_id` matches `[A-Za-z0-9_-]+`. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
 
-Give every gateway the same `global` numbers. The smallest non-zero value wins.
+This is a complete file for the first of three gateways. The same text is in `config.example.yaml`.
+
+```yaml
+# One process per gateway, and one mount per process.
+# The RPM installs this file as /etc/cephfs-tiering/config.yaml.
+# Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
+
+node_id: gw-1
+mount: /mnt/cephfs
+cold_pool: cephfs_data_cold
+temp_dir: /mnt/cephfs/.tiering/tmp
+hold_dir: /mnt/cephfs/.tiering/hold
+
+# auto tries the eBPF object and falls back to fanotify.
+# ebpf | fanotify | none
+probe: auto
+probe_object: /usr/libexec/cephfs-tiering/probe.bpf.o
+
+# false: only files this process saw created. true: also rewrites.
+include_rewrites: false
+
+# Floor for every path. A file smaller than this stays hot.
+min_size: 1048576
+
+# hot_extensions never migrate. An empty cold_extensions list allows every
+# other extension. realtime.min_bytes queues a file as soon as it closes.
+# fullness lowers that cutoff while the mount is at least percent full.
+# offline walks the mount. It stores each directory's ceph.dir.rctime and
+# skips a subtree that has not changed. access_age and modify_age are
+# independent: either clock being old enough qualifies the file. Zero
+# disables that clock. Durations use Go's units (720h is 30 days).
+policy:
+  hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
+  cold_extensions: []
+  realtime:
+    min_bytes: 104857600
+  fullness:
+    percent: 90
+    min_bytes: 1048576
+  offline:
+    enabled: false
+    interval: 24h
+    min_bytes: 1048576
+    access_age: 720h
+    modify_age: 2160h
+    hot_extensions: []
+    cold_extensions: []
+
+# Wait this long after the file was last seen before claiming it.
+min_idle: 30s
+# Size and mtime must stay unchanged for this long while the file is immutable.
+stable_window: 2s
+# Lease on a claimed file. A dead migrator is recovered after this.
+lock_ttl: 30s
+# Another gateway may claim a file the preferred owner has left this long.
+orphan_after: 15s
+max_attempts: 8
+
+# This node's caps. 0 on a rate is unlimited. max_tasks 0 becomes 2.
+gateway:
+  max_tasks: 2
+  max_bytes_per_sec: 104857600
+  max_files_per_sec: 20
+
+# Cluster budget, split across live gateways that have work.
+# Every gateway should advertise the same numbers. The smallest non-zero wins.
+global:
+  max_bytes_per_sec: 209715200
+  max_files_per_sec: 40
+
+nats:
+  listen: 127.0.0.1
+  port: 4222
+  cluster_name: cephfs-tiering
+  # host:port the other gateways dial for THIS node's cluster route.
+  cluster_advertise: 10.0.0.1:6222
+  store_dir: /var/lib/cephfs-tiering/jetstream
+  # Every gateway, including this one, on the cluster (route) port.
+  peers:
+    - nats://10.0.0.1:6222
+    - nats://10.0.0.2:6222
+    - nats://10.0.0.3:6222
+```
 
 ## Build and run
 
