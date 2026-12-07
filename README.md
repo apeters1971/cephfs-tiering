@@ -1,10 +1,14 @@
 # cephfs-tiering
 
-`cephfs-tiering` runs on the gateway nodes that export a CephFS filesystem over knfsd. Each gateway watches files that were created (and then closed) on the local mount, records them in a shared key-value store, and copies them from the hot pool onto a cold pool. The copy is published with a rename that can be rolled back if a write lands in the gap.
+`cephfs-tiering` runs on the gateway nodes that export a CephFS filesystem over knfsd. It demotes files from the hot pool onto a cold pool. One process handles one mount. NFS client I/O shows up in that process because knfsd enters the local VFS. The service only demotes. There is no promotion path back to the hot pool.
 
-The service only demotes. There is no promotion path back to the hot pool.
+Two paths select files. Both write the same record into a shared key-value store, and the same copier publishes the cold object with a rename that can be rolled back if a write lands in the gap.
 
-One process runs on every gateway. NFS client I/O shows up in that process because knfsd enters the local VFS.
+**Online.** The probe watches `open` and `close` on the mount. When the last close of a file this process saw created arrives, the realtime policy decides whether to queue it. A file is queued when it is at least `min_size`, at least `policy.realtime.min_bytes`, and its extension is allowed. Extensions on `policy.hot_extensions` stay hot. `policy.cold_extensions`, when set, is the only set of extensions that may move. This path is driven by client activity: a close is the trigger, and a file that is never closed on this gateway is never seen here.
+
+**Offline.** A timer walks the mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs.
+
+**Fullness.** Both paths also watch how full the mount is. When used space reaches `policy.fullness.percent`, the size cutoff drops to `policy.fullness.min_bytes` and the walk stops requiring an old atime or mtime, so large files move before the volume returns `ENOSPC`. `percent: 0` disables that guard. The check is a `statfs` sample, taken at most every 5 seconds, on the close path and at the start of a walk.
 
 ## Layout
 
