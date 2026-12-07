@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"cephfs-tiering/internal/cluster"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/fsys"
+	"cephfs-tiering/internal/manual"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/probe"
 	"cephfs-tiering/internal/probe/bpf"
@@ -36,7 +39,8 @@ have work. A gateway that stops heartbeating loses its share on the next round.
 
   cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
   cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
-  cephfs-tiering enqueue -c /etc/cephfs-tiering/config.yaml /mnt/cephfs/path
+  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to cold /mnt/cephfs/path
+  cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to hot /mnt/cephfs/path
 `
 
 func main() {
@@ -51,6 +55,8 @@ func main() {
 		status(os.Args[2:])
 	case "enqueue":
 		enqueue(os.Args[2:])
+	case "migrate":
+		migrateFile(os.Args[2:])
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usageText)
 	default:
@@ -133,9 +139,9 @@ func status(args []string) {
 		}
 		counts[rec.State]++
 	}
-	fmt.Printf("files: hot=%d claimed=%d migrating=%d cold=%d skipped=%d error=%d\n",
-		counts[record.StateHot], counts[record.StateClaimed], counts[record.StateMigrating],
-		counts[record.StateCold], counts[record.StateSkipped], counts[record.StateError])
+	fmt.Printf("files: hot=%d promote=%d claimed=%d migrating=%d cold=%d promoted=%d skipped=%d error=%d\n",
+		counts[record.StateHot], counts[record.StatePromote], counts[record.StateClaimed], counts[record.StateMigrating],
+		counts[record.StateCold], counts[record.StatePromoted], counts[record.StateSkipped], counts[record.StateError])
 }
 
 func enqueue(args []string) {
@@ -146,19 +152,38 @@ func enqueue(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering enqueue -c config.yaml PATH")
 		os.Exit(2)
 	}
-	cfg, err := config.Load(*configPath)
+	inject(*configPath, fs.Arg(0), record.TargetCold)
+}
+
+func migrateFile(args []string) {
+	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
+	configPath := fs.String("c", "", "config file")
+	to := fs.String("to", "", "hot or cold")
+	_ = fs.Parse(args)
+	if *configPath == "" || *to == "" || fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering migrate -c config.yaml -to hot|cold PATH")
+		os.Exit(2)
+	}
+	inject(*configPath, fs.Arg(0), *to)
+}
+
+func inject(configPath, path, to string) {
+	cfg, err := config.Load(configPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	path := fs.Arg(0)
+	if to == record.TargetHot && cfg.HotPool == "" {
+		fmt.Fprintln(os.Stderr, "hot_pool is not configured")
+		os.Exit(1)
+	}
+	if !underMount(cfg.Mount, path) {
+		fmt.Fprintf(os.Stderr, "%s is outside %s\n", path, cfg.Mount)
+		os.Exit(1)
+	}
 	info, err := fsys.NewOS().Stat(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	if !info.Mode.IsRegular() {
-		fmt.Fprintln(os.Stderr, "not a regular file")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -169,22 +194,22 @@ func enqueue(args []string) {
 		os.Exit(1)
 	}
 	defer nc.Close()
-	rec := record.File{
-		Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size,
-		MTime: info.ModTime.UnixNano(), State: record.StateHot, Tier: "hot",
-		Seen: time.Now().UnixNano(),
-	}
-	buf, err := rec.Marshal()
+	seen := time.Now().Add(-cfg.MinIdle.D())
+	key, err := manual.Queue(ctx, st, path, info, to, seen)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stderr, "migrate %s: %v\n", path, err)
 		os.Exit(1)
 	}
-	key := record.FileKey(info.Dev, info.Inode)
-	if _, err := st.Create(ctx, key, buf); err != nil {
-		fmt.Fprintf(os.Stderr, "enqueue %s: %v\n", key, err)
-		os.Exit(1)
+	fmt.Printf("queued %s -> %s (%s)\n", path, to, key)
+}
+
+func underMount(root, path string) bool {
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	if path == root {
+		return false
 	}
-	fmt.Printf("queued %s (%s)\n", path, key)
+	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
 func load(args []string) config.Config {

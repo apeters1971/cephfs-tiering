@@ -67,6 +67,61 @@ func TestAgentMigratesQueuedFile(t *testing.T) {
 	}
 }
 
+func TestScanReconcilePromotesColdFile(t *testing.T) {
+	fs := fsys.NewMem()
+	fs.Mkdir("/mnt")
+	fs.Seed("/mnt/fresh.dat", 1, 4, []byte("0123456789"))
+	fs.SetTimes("/mnt/fresh.dat", time.Now(), time.Now())
+	fs.SetXattr("/mnt", "ceph.dir.rctime", "1.0")
+	fs.SetXattr("/mnt/fresh.dat", fsys.LayoutPoolXattr, "cold")
+	old := time.Now().Add(-48 * time.Hour)
+	fs.Seed("/mnt/stale.dat", 1, 5, []byte("0123456789"))
+	fs.SetTimes("/mnt/stale.dat", old, old)
+	fs.SetXattr("/mnt/stale.dat", fsys.LayoutPoolXattr, "hot")
+	fs.Seed("/mnt/other.dat", 1, 6, []byte("0123456789"))
+	fs.SetTimes("/mnt/other.dat", old, old)
+	fs.SetXattr("/mnt/other.dat", fsys.LayoutPoolXattr, "archive")
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/mnt", HotPool: "hot", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Policy: config.PolicyConfig{Offline: config.OfflinePolicy{
+			Reconcile: true,
+			MinBytes:  1,
+			AccessAge: config.Duration(24 * time.Hour),
+			ModifyAge: config.Duration(24 * time.Hour),
+		}},
+	}
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.runScan(context.Background())
+
+	raw, _, err := st.Get(context.Background(), record.FileKey(1, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StatePromote || got.Target != record.TargetHot || !got.Force {
+		t.Fatalf("fresh file on cold pool: %+v", got)
+	}
+	raw, _, err = st.Get(context.Background(), record.FileKey(1, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StateHot || got.Target == record.TargetHot {
+		t.Fatalf("stale file on hot pool: %+v", got)
+	}
+	if _, _, err := st.Get(context.Background(), record.FileKey(1, 6)); err == nil {
+		t.Fatal("a pool that is neither hot nor cold must be left alone")
+	}
+}
+
 func TestObserveAppliesRealtimePolicy(t *testing.T) {
 	fs := fsys.NewMem()
 	cfg := config.Config{

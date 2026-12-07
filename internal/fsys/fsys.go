@@ -27,6 +27,9 @@ type Info struct {
 	Mode       os.FileMode
 }
 
+// LayoutPoolXattr is the CephFS pool that holds a file's bytes.
+const LayoutPoolXattr = "ceph.file.layout.pool"
+
 // Usage is the capacity of the filesystem that holds path.
 type Usage struct {
 	Total uint64

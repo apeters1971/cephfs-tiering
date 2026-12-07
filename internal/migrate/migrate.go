@@ -66,11 +66,14 @@ type Pacer interface {
 
 // Deps are the collaborators for one migration attempt.
 type Deps struct {
-	FS           fsys.Ops
-	Store        store.Store
-	Key          string
-	Limiter      Pacer
-	ColdPool     string
+	FS       fsys.Ops
+	Store    store.Store
+	Key      string
+	Limiter  Pacer
+	ColdPool string
+	// Pool is the hot pool used when the record asks for a promotion.
+	// A demotion uses ColdPool.
+	Pool         string
 	TempDir      string
 	HoldDir      string
 	StableWindow time.Duration
@@ -108,7 +111,8 @@ func (d Deps) sleep(ctx context.Context, dur time.Duration) error {
 	}
 }
 
-// Do migrates one claimed file. On success the stored record is cold.
+// Do migrates one claimed file onto the pool selected by rec.Target.
+// On success the stored record is cold, or promoted when the target is hot.
 // On failure the caller still owns the lease and should release it.
 func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, uint64, error) {
 	if rec.Path == "" || rec.Fence == "" || d.Key == "" {
@@ -131,8 +135,11 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 	if !info.Mode.IsRegular() {
 		return rec, 0, ErrSkip
 	}
-	if d.MinSize > 0 && info.Size < d.MinSize {
+	if !rec.Force && d.MinSize > 0 && info.Size < d.MinSize {
 		return rec, 0, ErrSkip
+	}
+	if rec.Promote() && d.Pool == "" {
+		return rec, 0, fmt.Errorf("hot_pool is not configured")
 	}
 	if rec.Inode != 0 && info.Inode != rec.Inode {
 		return rec, 0, ErrSkip
@@ -249,8 +256,12 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 		keepHold = true
 		return rec, 0, err
 	}
-	rec.State = record.StateCold
-	rec.Tier = "cold"
+	rec.State = rec.DoneState()
+	if rec.Promote() {
+		rec.Tier = "hot"
+	} else {
+		rec.Tier = "cold"
+	}
 	rec.Inode = nowInfo.Inode
 	rec.Size = nowInfo.Size
 	rec.MTime = nowInfo.ModTime.UnixNano()
@@ -329,7 +340,7 @@ func copyFile(ctx context.Context, d Deps, src, dst string, fresh bool, rec *rec
 		if err != nil {
 			return err
 		}
-		if err := d.FS.SetLayoutPool(dst, d.ColdPool); err != nil {
+		if err := d.FS.SetLayoutPool(dst, d.destPool(rec)); err != nil {
 			_ = out.Close()
 			_ = d.FS.Remove(dst)
 			return err
@@ -477,7 +488,7 @@ func Recover(fs fsys.Ops, tempDir, holdDir string, rec record.File) (record.File
 		_ = fs.SetImmutable(rec.Path, false)
 	}
 	if rec.Fence == "" {
-		return releaseHot(rec), nil
+		return releaseQueued(rec), nil
 	}
 	temp := filepath.Join(tempDir, rec.Fence+".tmp")
 	hold := filepath.Join(holdDir, rec.Fence+".hold")
@@ -504,20 +515,20 @@ func Recover(fs fsys.Ops, tempDir, holdDir string, rec record.File) (record.File
 				return rec, nil
 			}
 			_ = fs.Remove(temp)
-			return releaseHot(rec), nil
+			return releaseQueued(rec), nil
 		}
 		_ = fs.Remove(hold)
 		_ = fs.Remove(temp)
 		if swapped && snapshotMatch(holdInfo, rec) {
-			return releaseCold(rec, info), nil
+			return releaseDone(rec, info), nil
 		}
-		return releaseHot(rec), nil
+		return releaseQueued(rec), nil
 	}
 	_ = fs.Remove(temp)
 	if swapped && snapshotMatch(info, rec) {
-		return releaseCold(rec, info), nil
+		return releaseDone(rec, info), nil
 	}
-	return releaseHot(rec), nil
+	return releaseQueued(rec), nil
 }
 
 func snapshotMatch(info fsys.Info, rec record.File) bool {
@@ -527,18 +538,33 @@ func snapshotMatch(info fsys.Info, rec record.File) bool {
 	return info.Size == rec.FrozenSize && info.ModTime.UnixNano() == rec.FrozenMTime
 }
 
-func releaseHot(rec record.File) record.File {
-	rec.State = record.StateHot
-	rec.Tier = "hot"
+func (d Deps) destPool(rec *record.File) string {
+	if rec != nil && rec.Promote() {
+		return d.Pool
+	}
+	return d.ColdPool
+}
+
+func releaseQueued(rec record.File) record.File {
+	rec.State = rec.QueueState()
+	if rec.Promote() {
+		rec.Tier = "cold"
+	} else {
+		rec.Tier = "hot"
+	}
 	rec.Owner = ""
 	rec.Fence = ""
 	rec.LeaseUntil = 0
 	return rec
 }
 
-func releaseCold(rec record.File, info fsys.Info) record.File {
-	rec.State = record.StateCold
-	rec.Tier = "cold"
+func releaseDone(rec record.File, info fsys.Info) record.File {
+	rec.State = rec.DoneState()
+	if rec.Promote() {
+		rec.Tier = "hot"
+	} else {
+		rec.Tier = "cold"
+	}
 	rec.Inode = info.Inode
 	rec.Size = info.Size
 	rec.MTime = info.ModTime.UnixNano()

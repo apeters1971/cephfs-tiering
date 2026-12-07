@@ -16,8 +16,17 @@ const (
 	StateClaimed   State = "claimed"
 	StateMigrating State = "migrating"
 	StateCold      State = "cold"
+	StatePromote   State = "promote"
+	StatePromoted  State = "promoted"
 	StateSkipped   State = "skipped"
 	StateError     State = "error"
+)
+
+const (
+	// TargetCold moves the file onto the cold pool. An empty target means the same.
+	TargetCold = "cold"
+	// TargetHot moves the file onto the hot pool.
+	TargetHot = "hot"
 )
 
 // File is the tiering state of one inode.
@@ -34,6 +43,8 @@ type File struct {
 	MTime       int64  `json:"mtime"`
 	State       State  `json:"state"`
 	Tier        string `json:"tier,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Force       bool   `json:"force,omitempty"`
 	Owner       string `json:"owner,omitempty"`
 	Fence       string `json:"fence,omitempty"`
 	LeaseUntil  int64  `json:"lease_until,omitempty"`
@@ -51,6 +62,25 @@ func FileKey(dev, ino uint64) string {
 
 func GatewayKey(id string) string {
 	return "gw." + id
+}
+
+// Promote reports a request to move the file onto the hot pool.
+func (f File) Promote() bool { return f.Target == TargetHot }
+
+// QueueState is the state that waits to be claimed for this record's target.
+func (f File) QueueState() State {
+	if f.Promote() {
+		return StatePromote
+	}
+	return StateHot
+}
+
+// DoneState is the state stored after the swap succeeds.
+func (f File) DoneState() State {
+	if f.Promote() {
+		return StatePromoted
+	}
+	return StateCold
 }
 
 // ScanKey is the cursor for one directory's CephFS rctime.

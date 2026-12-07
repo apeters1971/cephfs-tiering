@@ -179,6 +179,38 @@ func TestDoSkipsSmallAndOpenFiles(t *testing.T) {
 	}
 }
 
+func TestDoPromotesOntoHotPool(t *testing.T) {
+	fs, st, rec, d := setup(t)
+	rec.Target = record.TargetHot
+	rec.Force = true
+	buf, err := rec.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rev, err := st.Get(context.Background(), d.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CAS(context.Background(), d.Key, buf, rev); err != nil {
+		t.Fatal(err)
+	}
+	d.Pool = "hot"
+	d.MinSize = 1 << 20
+	out, _, err := Do(context.Background(), d, rec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.State != record.StatePromoted || out.Tier != "hot" {
+		t.Fatalf("record %+v", out)
+	}
+	if fs.LayoutPool(srcPath) != "hot" {
+		t.Fatalf("pool %q", fs.LayoutPool(srcPath))
+	}
+	if readAll(t, fs, srcPath) != payload {
+		t.Fatal("bytes changed")
+	}
+}
+
 func TestRecoverClearsFreezeWhenRenameDidNotHappen(t *testing.T) {
 	fs, _, rec, _ := setup(t)
 	if err := fs.Link(srcPath, holdDir+"/abc.hold"); err != nil {

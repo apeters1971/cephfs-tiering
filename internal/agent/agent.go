@@ -233,7 +233,13 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		a.release(ctx, key, rec, err)
 		return
 	}
-	out, _, err := migrate.Do(ctx, a.deps(key), rec, 0)
+	if rec.Promote() && a.cfg.HotPool == "" {
+		err := fmt.Errorf("hot_pool is not configured")
+		a.log.Warn("migrate", "path", rec.Path, "err", err)
+		a.release(ctx, key, rec, err)
+		return
+	}
+	out, _, err := migrate.Do(ctx, a.deps(key, rec), rec, 0)
 	if err != nil {
 		a.log.Warn("migrate", "path", rec.Path, "err", err)
 		a.release(ctx, key, rec, err)
@@ -242,12 +248,20 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 	a.log.Info("migrated", "path", rec.Path, "bytes", out.Size, "inode", out.Inode)
 }
 
-func (a *Agent) deps(key string) migrate.Deps {
+func (a *Agent) deps(key string, rec record.File) migrate.Deps {
+	min := a.cfg.MinSize
+	if rec.Force {
+		min = 0
+	}
+	pool := ""
+	if rec.Promote() {
+		pool = a.cfg.HotPool
+	}
 	return migrate.Deps{
 		FS: a.fs, Store: a.store, Key: key, Limiter: a.lim,
-		ColdPool: a.cfg.ColdPool, TempDir: a.cfg.TempDir, HoldDir: a.cfg.HoldDir,
+		ColdPool: a.cfg.ColdPool, Pool: pool, TempDir: a.cfg.TempDir, HoldDir: a.cfg.HoldDir,
 		StableWindow: a.cfg.StableWindow.D(), StableTries: 3,
-		LeaseTTL: a.cfg.LockTTL.D(), MinSize: a.cfg.MinSize, NodeID: a.id,
+		LeaseTTL: a.cfg.LockTTL.D(), MinSize: min, NodeID: a.id,
 		Busy: a.fileBusy,
 	}
 }
@@ -269,31 +283,36 @@ func (a *Agent) release(ctx context.Context, key string, rec record.File, cause 
 	if err != nil {
 		return
 	}
-	if cur.State == record.StateCold || (cur.Fence != "" && cur.Fence != rec.Fence) {
+	if cur.State == record.StateCold || cur.State == record.StatePromoted || (cur.Fence != "" && cur.Fence != rec.Fence) {
 		return
 	}
 	now := time.Now()
+	requeue := func() {
+		cur.State = cur.QueueState()
+		if cur.Promote() {
+			cur.Tier = "cold"
+		} else {
+			cur.Tier = "hot"
+		}
+		cur.NotBefore = now.Add(backoff(cur.Attempts, cause)).UnixNano()
+		cur.LastError = cause.Error()
+	}
 	switch {
 	case errors.Is(cause, migrate.ErrSkip):
 		cur.State = record.StateSkipped
 		cur.LastError = cause.Error()
 	case migrate.Retryable(cause):
-		cur.State = record.StateHot
-		cur.Tier = "hot"
 		if errors.Is(cause, migrate.ErrUnstable) || errors.Is(cause, migrate.ErrRaced) {
 			cur.Attempts++
 		}
-		cur.NotBefore = now.Add(backoff(cur.Attempts, cause)).UnixNano()
-		cur.LastError = cause.Error()
+		requeue()
 	default:
 		cur.Attempts++
 		cur.LastError = cause.Error()
 		if cur.Attempts >= a.cfg.MaxAttempts {
 			cur.State = record.StateError
 		} else {
-			cur.State = record.StateHot
-			cur.Tier = "hot"
-			cur.NotBefore = now.Add(backoff(cur.Attempts, cause)).UnixNano()
+			requeue()
 		}
 	}
 	cur.Owner = ""
@@ -374,10 +393,11 @@ func (a *Agent) sweep(ctx context.Context) {
 			if err != nil {
 				continue
 			}
-			if _, err := a.store.CAS(ctx, kv.Key, buf, kv.Rev); err == nil && next.State == record.StateHot {
+			if _, err := a.store.CAS(ctx, kv.Key, buf, kv.Rev); err == nil &&
+				(next.State == record.StateHot || next.State == record.StatePromote) {
 				a.enqueue(kv.Key)
 			}
-		case record.StateCold:
+		case record.StateCold, record.StatePromoted:
 			if rec.Fence == "" {
 				continue
 			}
@@ -388,7 +408,7 @@ func (a *Agent) sweep(ctx context.Context) {
 				continue
 			}
 			_, _ = a.store.CAS(ctx, kv.Key, buf, kv.Rev)
-		case record.StateHot:
+		case record.StateHot, record.StatePromote:
 			a.enqueue(kv.Key)
 		}
 	}
@@ -448,18 +468,23 @@ func (a *Agent) runScan(ctx context.Context) {
 	set := a.cfg.OfflineSet(full)
 	now := time.Now()
 	tiering := filepath.Join(a.cfg.Mount, ".tiering")
+	reconcile := a.cfg.Policy.Offline.Reconcile
+	if reconcile && a.cfg.HotPool == "" {
+		a.log.Warn("reconcile promotes nothing until hot_pool is set")
+	}
 	queued := 0
 	err := scan.Walk(ctx, a.fs, a.store, a.cfg.Mount, set.Stamp(full),
 		func(path string) bool { return under(tiering, path) },
 		func(path string, info fsys.Info) bool {
-			return set.Match(policy.Meta{
-				Name: filepath.Base(path), Size: info.Size,
-				Access: info.AccessTime, Modify: info.ModTime,
-			}, now)
+			if reconcile {
+				return true
+			}
+			return set.Match(a.meta(path, info), now)
 		},
 		func(path string, info fsys.Info) {
-			queued++
-			a.queue(ctx, probe.Candidate{Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size})
+			if a.consider(ctx, set, path, info, now, full) {
+				queued++
+			}
 		},
 	)
 	if err != nil && ctx.Err() == nil {
@@ -467,6 +492,191 @@ func (a *Agent) runScan(ctx context.Context) {
 		return
 	}
 	a.log.Info("offline scan", "queued", queued, "full", full)
+}
+
+func (a *Agent) meta(path string, info fsys.Info) policy.Meta {
+	return policy.Meta{
+		Name: filepath.Base(path), Size: info.Size,
+		Access: info.AccessTime, Modify: info.ModTime,
+	}
+}
+
+// consider queues a move when reconcile is on and the layout pool disagrees
+// with the offline policy. Otherwise it queues a demotion for a match.
+func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info fsys.Info, now time.Time, full bool) bool {
+	wantCold := set.Match(a.meta(path, info), now)
+	c := probe.Candidate{Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size}
+	if !a.cfg.Policy.Offline.Reconcile {
+		if !wantCold {
+			return false
+		}
+		a.queue(ctx, c)
+		return true
+	}
+	onCold, known := a.layoutTier(path)
+	if !known {
+		return false
+	}
+	toHot, move := policy.Correct(wantCold, onCold, full, a.cfg.HotPool != "")
+	if move {
+		target := record.TargetCold
+		if toHot {
+			target = record.TargetHot
+		}
+		return a.queueDirected(ctx, c, target)
+	}
+	a.alignRecord(ctx, c.Dev, c.Inode, wantCold, onCold)
+	return false
+}
+
+// layoutTier reports whether the file's bytes are on the cold pool.
+// A missing attribute is treated as hot. A pool that is neither hot nor
+// cold is unknown, and the scan leaves that file alone.
+func (a *Agent) layoutTier(path string) (onCold, known bool) {
+	raw, err := a.fs.Xattr(path, fsys.LayoutPoolXattr)
+	if err != nil {
+		return false, true
+	}
+	pool := strings.Trim(raw, "\x00 ")
+	switch pool {
+	case "":
+		return false, true
+	case a.cfg.ColdPool:
+		return true, true
+	}
+	if a.cfg.HotPool != "" && pool == a.cfg.HotPool {
+		return false, true
+	}
+	return false, false
+}
+
+func (a *Agent) queueDirected(ctx context.Context, c probe.Candidate, to string) bool {
+	promote := to == record.TargetHot
+	now := time.Now().UnixNano()
+	rec := record.File{
+		Path: c.Path, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
+		Seen: now, Target: record.TargetCold, State: record.StateHot, Tier: "hot",
+	}
+	if promote {
+		rec.Target = record.TargetHot
+		rec.State = record.StatePromote
+		rec.Tier = "cold"
+		rec.Force = true
+	}
+	buf, err := rec.Marshal()
+	if err != nil {
+		return false
+	}
+	key := record.FileKey(c.Dev, c.Inode)
+	if _, err := a.store.Create(ctx, key, buf); err == nil {
+		a.enqueue(key)
+		return true
+	} else if !errors.Is(err, store.ErrConflict) {
+		a.log.Warn("queue file", "path", c.Path, "err", err)
+		return false
+	}
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		return false
+	}
+	cur, err := record.Unmarshal(raw)
+	if err != nil {
+		return false
+	}
+	switch cur.State {
+	case record.StateClaimed, record.StateMigrating:
+		return false
+	case record.StateHot:
+		if !promote {
+			return false
+		}
+	case record.StatePromote:
+		if promote {
+			return false
+		}
+	case record.StateCold:
+		if !promote {
+			return false
+		}
+	case record.StatePromoted:
+		if promote {
+			return false
+		}
+	}
+	cur.Path = rec.Path
+	cur.Size = rec.Size
+	cur.Seen = now
+	cur.Target = rec.Target
+	cur.Force = rec.Force
+	cur.State = rec.State
+	cur.Tier = rec.Tier
+	cur.Owner = ""
+	cur.Fence = ""
+	cur.LeaseUntil = 0
+	cur.Attempts = 0
+	cur.NotBefore = 0
+	cur.LastError = ""
+	buf, err = cur.Marshal()
+	if err != nil {
+		return false
+	}
+	if _, err := a.store.CAS(ctx, key, buf, rev); err != nil {
+		return false
+	}
+	a.enqueue(key)
+	return true
+}
+
+// alignRecord drops a queued move that the policy no longer wants.
+// consider calls this only when it is not queueing a copy, including when
+// fullness or a missing hot pool blocks a promotion.
+func (a *Agent) alignRecord(ctx context.Context, dev, ino uint64, wantCold, onCold bool) {
+	key := record.FileKey(dev, ino)
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		return
+	}
+	cur, err := record.Unmarshal(raw)
+	if err != nil {
+		return
+	}
+	switch cur.State {
+	case record.StateHot, record.StateError:
+		if !onCold && wantCold {
+			return
+		}
+		if onCold {
+			cur.State = record.StateCold
+			cur.Tier = "cold"
+			cur.Target = record.TargetCold
+			cur.Force = false
+			cur.LastError = ""
+		} else {
+			cur.State = record.StateSkipped
+			cur.LastError = "reconcile: policy keeps the file on the hot pool"
+		}
+	case record.StatePromote:
+		if onCold {
+			cur.State = record.StateCold
+			cur.Tier = "cold"
+			cur.Target = record.TargetCold
+			cur.Force = false
+			cur.LastError = ""
+		} else {
+			cur.State = record.StateSkipped
+			cur.LastError = "reconcile: file is already on the hot pool"
+		}
+	default:
+		return
+	}
+	cur.Owner = ""
+	cur.Fence = ""
+	cur.LeaseUntil = 0
+	buf, err := cur.Marshal()
+	if err != nil {
+		return
+	}
+	_, _ = a.store.CAS(ctx, key, buf, rev)
 }
 
 func (a *Agent) scanLeader() bool {
@@ -645,7 +855,7 @@ func claimable(rec record.File, now time.Time) bool {
 	if rec.NotBefore > now.UnixNano() {
 		return false
 	}
-	return rec.State == record.StateHot || rec.State == ""
+	return rec.State == record.StateHot || rec.State == record.StatePromote || rec.State == ""
 }
 
 func preferred(self string, live []string, ino uint64, seen, now time.Time, orphan time.Duration) bool {

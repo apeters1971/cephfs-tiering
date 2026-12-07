@@ -70,9 +70,35 @@ func TestFullBoundary(t *testing.T) {
 	}
 }
 
+func TestCorrectRestoresThePolicyTier(t *testing.T) {
+	if toHot, ok := Correct(true, false, false, true); ok != true || toHot {
+		t.Fatalf("demote toHot=%v ok=%v", toHot, ok)
+	}
+	if _, ok := Correct(true, true, false, true); ok {
+		t.Fatal("already cold")
+	}
+	if _, ok := Correct(false, false, false, true); ok {
+		t.Fatal("already hot")
+	}
+	toHot, ok := Correct(false, true, false, true)
+	if !ok || !toHot {
+		t.Fatal("cold file that the policy wants hot should be promoted")
+	}
+	if _, ok := Correct(false, true, true, true); ok {
+		t.Fatal("fullness holds cold files")
+	}
+	if _, ok := Correct(false, true, false, false); ok {
+		t.Fatal("promotion needs a hot pool")
+	}
+}
+
 func TestStampChangesWithFullness(t *testing.T) {
 	s := Set{MinBytes: 10, AccessAge: time.Hour}
 	if s.Stamp(false) == s.Stamp(true) {
 		t.Fatal("fullness must invalidate scan cursors")
+	}
+	s.Reconcile = true
+	if s.Stamp(false) == (Set{MinBytes: 10, AccessAge: time.Hour}).Stamp(false) {
+		t.Fatal("reconcile must invalidate scan cursors")
 	}
 }

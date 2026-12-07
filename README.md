@@ -1,14 +1,16 @@
 # cephfs-tiering
 
-`cephfs-tiering` runs on the gateway nodes that export a CephFS filesystem over knfsd. It demotes files from the hot pool onto a cold pool. One process handles one mount. NFS client I/O shows up in that process because knfsd enters the local VFS. The service only demotes. There is no promotion path back to the hot pool.
+`cephfs-tiering` runs on the gateway nodes that export a CephFS filesystem over knfsd. It moves files between the hot pool and the cold pool. One process handles one mount. NFS client I/O shows up in that process because knfsd enters the local VFS. The online policy only demotes. The offline walk demotes too, and with `policy.offline.reconcile` it also promotes a file whose pool disagrees with that policy. An operator can move one file either way with `migrate`.
 
 Two paths select files. Both write the same record into a shared key-value store, and the same copier publishes the cold object with a rename that can be rolled back if a write lands in the gap.
 
 **Online.** The probe watches `open` and `close` on the mount. When the last close of a file this process saw created arrives, the realtime policy decides whether to queue it. A file is queued when it is at least `min_size`, at least `policy.realtime.min_bytes`, and its extension is allowed. Extensions on `policy.hot_extensions` stay hot. `policy.cold_extensions`, when set, is the only set of extensions that may move. This path is driven by client activity: a close is the trigger, and a file that is never closed on this gateway is never seen here.
 
-**Offline.** A timer walks the mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs.
+**Offline.** A timer walks the mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs. `policy.offline.reconcile` compares each file's `ceph.file.layout.pool` with the tier that policy describes. A hot-pool file the policy wants cold is queued for demotion. A cold-pool file the policy wants hot is queued for promotion onto `hot_pool`. Promotion waits while the mount is over the fullness threshold, and it is skipped when `hot_pool` is empty. A file already on the wanted pool is left there.
 
 **Fullness.** Both paths also watch how full the mount is. When used space reaches `policy.fullness.percent`, the size cutoff drops to `policy.fullness.min_bytes` and the walk stops requiring an old atime or mtime, so large files move before the volume returns `ENOSPC`. `percent: 0` disables that guard. The check is a `statfs` sample, taken at most every 5 seconds, on the close path and at the start of a walk.
+
+**By hand.** `cephfs-tiering migrate -to cold` or `-to hot` queues one file and skips the size, extension, and age rules. `-to hot` copies it onto `hot_pool`. The same swap is used in both directions. `enqueue` is the same as `migrate -to cold`. The gateway that owns the inode claims the record; this does not have to be the machine where the command was run.
 
 ## Layout
 
@@ -63,6 +65,8 @@ Before a copy, and again after the freeze, the agent asks whether the inode is s
 
 The walk has its own size and extension fields. `policy.offline.hot_extensions` is added to the shared hot list. A non-empty `policy.offline.cold_extensions` replaces the shared allow-list for the walk. `access_age` and `modify_age` are independent: a file is queued when it has not been accessed for that long, or when it has not been modified for that long. Zero disables that clock. With both zero, the name and the size are enough. A zero atime or mtime is treated as unknown and does not count as old. Durations use Go units, so 30 days is `720h`.
 
+`policy.offline.reconcile` makes the walk correct the pool as well as select new demotions. It reads `ceph.file.layout.pool`. A missing attribute is treated as the hot pool. A pool that is neither `hot_pool` nor `cold_pool` is left alone. A file on the cold pool that the offline policy does not select is promoted. A file on the hot pool that the policy selects is demoted. While the mount is over `policy.fullness.percent`, promotions are not queued. `hot_pool` is required for a promotion. Turning reconcile on changes the scan stamp, so the next pass walks the tree again.
+
 ## Shared store
 
 Each process embeds a NATS server and a JetStream KV bucket named `tiering`.
@@ -81,10 +85,12 @@ With three or more `nats.peers` the bucket is created with 3 replicas. A quorum 
 
 | State | Meaning |
 | --- | --- |
-| `hot` | Closed and waiting. `not_before` holds a retry backoff. |
+| `hot` | Waiting to move onto the cold pool. `not_before` holds a retry backoff. |
+| `promote` | Waiting to move onto the hot pool. A manual `migrate -to hot` uses this. |
 | `claimed` | A gateway owns it and holds a lease. |
 | `migrating` | Freeze finished; the rename is in progress. `frozen_size` and `frozen_mtime` are the snapshot. |
 | `cold` | The path now names the cold-pool file. `inode` is the new inode. |
+| `promoted` | The path now names the hot-pool file after a manual promotion. |
 | `skipped` | Not a regular file, below `min_size`, or the temp directory is on another volume. |
 | `error` | `max_attempts` (default 8) exhausted, or recovery found the source gone. |
 
@@ -152,6 +158,8 @@ This is a complete file for the first of three gateways. The same text is in `co
 
 node_id: gw-1
 mount: /mnt/cephfs
+# Used by `migrate -to hot`. The automatic policies do not read this.
+hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
 temp_dir: /mnt/cephfs/.tiering/tmp
 hold_dir: /mnt/cephfs/.tiering/hold
@@ -190,6 +198,8 @@ policy:
     modify_age: 2160h
     hot_extensions: []
     cold_extensions: []
+    # Move a file back when its layout pool disagrees with this policy.
+    reconcile: false
 
 # Wait this long after the file was last seen before claiming it.
 min_idle: 30s
@@ -272,7 +282,8 @@ The unit runs as root. Root covers the probe, the immutable ioctl, and the Ceph 
 ```
 cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
 cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
-cephfs-tiering enqueue -c /etc/cephfs-tiering/config.yaml /mnt/cephfs/path
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to cold /mnt/cephfs/path
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to hot /mnt/cephfs/path
 ```
 
-`run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `enqueue` stats a regular file and creates its `hot` record; it fails if that key already exists.
+`run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `migrate` queues one regular file under `mount`. `-to cold` demotes it. `-to hot` promotes it and requires `hot_pool`. A file that is already claimed is left alone. `enqueue` is a demotion with the same effect as `-to cold`.

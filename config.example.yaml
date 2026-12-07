@@ -18,6 +18,8 @@
 
 node_id: gw-1
 mount: /mnt/cephfs
+# Used by `migrate -to hot`. The automatic policies do not read this.
+hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
 temp_dir: /mnt/cephfs/.tiering/tmp
 hold_dir: /mnt/cephfs/.tiering/hold
@@ -56,6 +58,8 @@ policy:
     modify_age: 2160h
     hot_extensions: []
     cold_extensions: []
+    # Move a file back when its layout pool disagrees with this policy.
+    reconcile: false
 
 min_idle: 30s
 stable_window: 2s

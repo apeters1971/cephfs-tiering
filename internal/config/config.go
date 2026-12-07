@@ -89,6 +89,11 @@ type OfflinePolicy struct {
 	ModifyAge      Duration `yaml:"modify_age"`
 	HotExtensions  []string `yaml:"hot_extensions"`
 	ColdExtensions []string `yaml:"cold_extensions"`
+	// Reconcile moves a file whose layout pool disagrees with this policy.
+	// A cold file the policy wants hot is promoted. A hot file the policy
+	// wants cold is demoted. Promotion is skipped while the mount is over
+	// the fullness threshold.
+	Reconcile bool `yaml:"reconcile"`
 }
 
 // Config is one gateway's settings. A zero byte or file rate means unlimited.
@@ -96,6 +101,7 @@ type OfflinePolicy struct {
 type Config struct {
 	NodeID          string        `yaml:"node_id"`
 	Mount           string        `yaml:"mount"`
+	HotPool         string        `yaml:"hot_pool"`
 	ColdPool        string        `yaml:"cold_pool"`
 	TempDir         string        `yaml:"temp_dir"`
 	HoldDir         string        `yaml:"hold_dir"`
@@ -211,6 +217,7 @@ func (c Config) OfflineSet(full bool) policy.Set {
 	}
 	return policy.Set{
 		Hot: hot, Cold: cold, MinBytes: min, AccessAge: access, ModifyAge: modify,
+		Reconcile: c.Policy.Offline.Reconcile,
 	}
 }
 
