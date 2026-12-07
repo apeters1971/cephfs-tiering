@@ -39,7 +39,8 @@ struct ikey {
 	__u64 ino;
 };
 
-struct state {
+/* Named to avoid the kernel's enum state, which vmlinux.h declares. */
+struct tier_open {
 	__s32 opens;
 	__u8 created;
 	__u8 written;
@@ -61,7 +62,7 @@ struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1 << 20);
 	__type(key, struct ikey);
-	__type(value, struct state);
+	__type(value, struct tier_open);
 } states SEC(".maps");
 
 struct {
@@ -140,9 +141,9 @@ static __always_inline int want_file(struct file *file, struct ikey *key, __u64 
 
 static __always_inline void note_open(struct ikey *key, __u8 created, __u8 written)
 {
-	struct state *s = bpf_map_lookup_elem(&states, key);
+	struct tier_open *s = bpf_map_lookup_elem(&states, key);
 	if (!s) {
-		struct state init = {};
+		struct tier_open init = {};
 		init.opens = 1;
 		init.created = created;
 		init.written = written;
@@ -208,7 +209,7 @@ static __always_inline int on_close_file(struct file *file)
 	__u32 fmode = 0;
 	if (!want_file(file, &key, &size, &fmode))
 		return 0;
-	struct state *s = bpf_map_lookup_elem(&states, &key);
+	struct tier_open *s = bpf_map_lookup_elem(&states, &key);
 	if (!s)
 		return 0;
 	__s32 prev = __sync_fetch_and_add(&s->opens, -1);
