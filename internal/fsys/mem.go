@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"sort"
 	"sync"
 	"time"
 )
@@ -28,6 +29,9 @@ type inode struct {
 
 // Mem is an in-memory filesystem with rename, hardlink, and immutable.
 type Mem struct {
+	// NoImmutable makes SetImmutable return ErrUnsupported, as on CephFS.
+	NoImmutable bool
+
 	mu       sync.Mutex
 	nodes    map[string]*inode
 	next     uint64
@@ -272,6 +276,9 @@ func (m *Mem) SetImmutable(path string, on bool) error {
 	if ino == nil {
 		return os.ErrNotExist
 	}
+	if m.NoImmutable {
+		return ErrUnsupported
+	}
 	ino.immutable = on
 	return nil
 }
@@ -394,8 +401,35 @@ func (m *Mem) Chmod(path string, mode os.FileMode) error {
 	if ino == nil {
 		return os.ErrNotExist
 	}
-	ino.mode = (ino.mode & os.ModeType) | mode.Perm()
+	ino.mode = (ino.mode & os.ModeType) | (mode & modeBits)
 	return nil
+}
+
+func (m *Mem) Chtimes(path string, atime, mtime time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return os.ErrNotExist
+	}
+	ino.atime = atime
+	ino.mtime = mtime
+	return nil
+}
+
+func (m *Mem) ListXattr(path string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return nil, os.ErrNotExist
+	}
+	names := make([]string, 0, len(ino.xattr))
+	for name := range ino.xattr {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func (m *Mem) Xattr(path, name string) (string, error) {

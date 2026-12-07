@@ -3,6 +3,7 @@
 package fsys
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"unsafe"
@@ -26,6 +27,9 @@ func (OS) SetImmutable(path string, on bool) error {
 	defer f.Close()
 	flags, err := unix.IoctlGetInt(int(f.Fd()), unix.FS_IOC_GETFLAGS)
 	if err != nil {
+		if unsupportedFlag(err) {
+			return ErrUnsupported
+		}
 		return fmt.Errorf("get inode flags: %w", err)
 	}
 	if on {
@@ -36,9 +40,16 @@ func (OS) SetImmutable(path string, on bool) error {
 	// FS_IOC_SETFLAGS takes a pointer to a long. Go's int matches that on Linux.
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(f.Fd()), uintptr(unix.FS_IOC_SETFLAGS), uintptr(unsafe.Pointer(&flags)))
 	if errno != 0 {
+		if unsupportedFlag(errno) {
+			return ErrUnsupported
+		}
 		return fmt.Errorf("set inode flags: %w", errno)
 	}
 	return nil
+}
+
+func unsupportedFlag(err error) bool {
+	return errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS)
 }
 
 func setFileLayout(path, pool string) error {

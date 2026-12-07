@@ -164,7 +164,33 @@ func (OS) Chown(path string, uid, gid int) error {
 }
 
 func (OS) Chmod(path string, mode os.FileMode) error {
-	return os.Chmod(path, mode.Perm())
+	return os.Chmod(path, mode&modeBits)
+}
+
+func (OS) Chtimes(path string, atime, mtime time.Time) error {
+	return os.Chtimes(path, atime, mtime)
+}
+
+func (OS) ListXattr(path string) ([]string, error) {
+	n, err := unix.Llistxattr(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	buf := make([]byte, n)
+	n, err = unix.Llistxattr(path, buf)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, name := range strings.Split(string(buf[:n]), "\x00") {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
 func (OS) Xattr(path, name string) (string, error) {

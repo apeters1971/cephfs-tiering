@@ -38,6 +38,17 @@ func TestMountsPutScratchOnEachCephFS(t *testing.T) {
 	}
 }
 
+func TestMountsNeedDistinctTapeNames(t *testing.T) {
+	cfg := Config{
+		NodeID: "gw-1", Mount: "/cern/home", ColdPool: "cold",
+		Mounts: []string{"/a/data", "/b/data"},
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("two mounts named data would share a tape directory")
+	}
+}
+
 func TestMountsRejectASharedTempDir(t *testing.T) {
 	cfg := Config{
 		NodeID: "gw-1", Mount: "/cern/home", ColdPool: "cold",

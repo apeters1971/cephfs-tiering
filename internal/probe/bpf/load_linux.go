@@ -100,7 +100,7 @@ func watchDevs(coll *ebpf.Collection, mounts []string) error {
 		if err := unix.Stat(m, &st); err != nil {
 			return fmt.Errorf("stat %s: %w", m, err)
 		}
-		devs = append(devs, uint64(st.Dev))
+		devs = append(devs, kernelDev(uint64(st.Dev)))
 	}
 	if m := coll.Maps["vol_devs"]; m != nil {
 		one := uint8(1)
@@ -142,7 +142,7 @@ func (p *Probe) IsOpen(dev, ino uint64) bool {
 	if p.states == nil {
 		return false
 	}
-	key := inodeKey{Dev: dev, Ino: ino}
+	key := inodeKey{Dev: kernelDev(dev), Ino: ino}
 	var val stateVal
 	if err := p.states.Lookup(&key, &val); err != nil {
 		return false

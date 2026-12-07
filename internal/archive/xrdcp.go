@@ -9,8 +9,19 @@ import (
 )
 
 // Xrdcp is the XRootD client. Bin defaults to xrdcp on PATH.
+// Checksum is an xrdcp checksum type such as adler32. Every transfer then
+// compares the checksum at both ends. Empty or "none" skips the check.
 type Xrdcp struct {
-	Bin string
+	Bin      string
+	Checksum string
+}
+
+func (x Xrdcp) args(src, dst string) []string {
+	args := []string{"-f"}
+	if x.Checksum != "" && x.Checksum != "none" {
+		args = append(args, "--cksum", x.Checksum+":source")
+	}
+	return append(args, src, dst)
 }
 
 func (x Xrdcp) bin() string {
@@ -65,7 +76,7 @@ func (x Xrdcp) Download(ctx context.Context, remote string) (io.ReadCloser, erro
 }
 
 func (x Xrdcp) run(ctx context.Context, src, dst string) error {
-	cmd := exec.CommandContext(ctx, x.bin(), "-f", src, dst)
+	cmd := exec.CommandContext(ctx, x.bin(), x.args(src, dst)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("xrdcp %s: %w (%s)", dst, err, out)

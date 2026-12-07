@@ -8,7 +8,8 @@
 # is replicated 3 ways; fewer peers run a single replica.
 #
 # Migration copies the file onto cold_pool, hardlinks the original aside,
-# freezes writers with the immutable flag, renames the temp file onto the
+# waits until no gateway has it open and its size and mtime are stable,
+# copies owner, mode, ACL, xattrs, and times, renames the temp file onto the
 # path, and renames the hardlink back if a write landed in that gap.
 #
 # gateway.* is this node's cap. global.* is split across live gateways that
@@ -87,6 +88,8 @@ archive:
   max_tasks: 2
   global_tasks: 4
   bin: xrdcp
+  # Compared on every transfer by xrdcp --cksum <type>:source; none disables.
+  checksum: adler32
 
 # One hpack archive per directory at this depth under the mount.
 # Level 2 is /cern/home/<letter>/<user>.

@@ -209,7 +209,7 @@ func putFile(t *testing.T, st *memstore.Store, f record.File) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Create(context.Background(), record.FileKey(f.Dev, f.Inode), buf); err != nil {
+	if _, err := st.Create(context.Background(), record.FileKey(f.Vol, f.Inode), buf); err != nil {
 		t.Fatal(err)
 	}
 }

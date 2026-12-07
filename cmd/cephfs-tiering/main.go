@@ -210,6 +210,11 @@ func inject(configPath, path, to string) {
 		os.Exit(1)
 	}
 	path = placed
+	vol, ok := volume.Index(cfg.CephMounts(), path)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "%s is not on a configured mount\n", path)
+		os.Exit(1)
+	}
 	osfs := fsys.NewOS()
 	info, err := osfs.Stat(path)
 	if err != nil {
@@ -232,7 +237,7 @@ func inject(configPath, path, to string) {
 	}
 	defer nc.Close()
 	seen := time.Now().Add(-cfg.MinIdle.D())
-	key, err := manual.Queue(ctx, st, path, info, target, recallTo, seen)
+	key, err := manual.Queue(ctx, st, path, vol, info, target, recallTo, seen)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "migrate %s: %v\n", path, err)
 		os.Exit(1)

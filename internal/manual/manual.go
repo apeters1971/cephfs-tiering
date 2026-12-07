@@ -22,9 +22,10 @@ var (
 
 // Queue writes a forced migration record for path.
 // to is hot, cold, archive, or recall. recallTo is performance or capacity
-// when to is recall. seen should already be old enough that min_idle does
-// not hold the file.
-func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to, recallTo string, seen time.Time) (string, error) {
+// when to is recall. vol is the index of the file's CephFS mount in the
+// config. seen should already be old enough that min_idle does not hold the
+// file.
+func Queue(ctx context.Context, st store.Store, path string, vol int, info fsys.Info, to, recallTo string, seen time.Time) (string, error) {
 	switch to {
 	case record.TargetHot, record.TargetCold, record.TargetArchive, record.TargetRecall:
 	default:
@@ -36,9 +37,9 @@ func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to,
 	if !info.Mode.IsRegular() {
 		return "", fmt.Errorf("not a regular file")
 	}
-	key := record.FileKey(info.Dev, info.Inode)
+	key := record.FileKey(vol, info.Inode)
 	rec := record.File{
-		Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size,
+		Path: path, Vol: vol, Dev: info.Dev, Inode: info.Inode, Size: info.Size,
 		MTime: info.ModTime.UnixNano(), Target: to, RecallTo: recallTo, Force: true,
 		Seen: seen.UnixNano(),
 	}
@@ -65,6 +66,7 @@ func Queue(ctx context.Context, st store.Store, path string, info fsys.Info, to,
 		return "", ErrInProgress
 	}
 	cur.Path = rec.Path
+	cur.Vol = rec.Vol
 	cur.Dev = rec.Dev
 	cur.Inode = rec.Inode
 	cur.Size = rec.Size

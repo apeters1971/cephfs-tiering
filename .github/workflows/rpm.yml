@@ -30,6 +30,9 @@ jobs:
     steps:
       - name: Install build tools
         run: |
+          # libbpf-devel is in CRB, which Rocky Linux 9 leaves disabled.
+          dnf install -y dnf-plugins-core
+          dnf config-manager --set-enabled crb
           dnf install -y git make clang bpftool libbpf-devel rpm-build \
             systemd-rpm-macros tar gzip redhat-rpm-config curl ca-certificates
 

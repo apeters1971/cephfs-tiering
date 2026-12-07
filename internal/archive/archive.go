@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"cephfs-tiering/internal/fsys"
+	"cephfs-tiering/internal/migrate"
 	"cephfs-tiering/internal/record"
 	"cephfs-tiering/internal/store"
 )
@@ -37,9 +38,22 @@ const (
 	XattrACL    = "user.cephfs.tier.acl"
 	XattrSize   = "user.cephfs.tier.size"
 	XattrCopied = "user.cephfs.tier.copied"
+	// XattrMTime and XattrATime keep the times, in Unix nanoseconds, that
+	// the truncate and the recall overwrite.
+	XattrMTime = "user.cephfs.tier.mtime"
+	XattrATime = "user.cephfs.tier.atime"
+	// XattrRemote is the tape URL the bytes went to. A recall reads it
+	// rather than recomputing it from the current config.
+	XattrRemote = "user.cephfs.tier.remote"
 	posixACL    = "system.posix_acl_access"
 	stateOn     = "archive"
 )
+
+// sealXattrs are written by the seal and removed by a recall or a rollback.
+var sealXattrs = []string{
+	XattrState, XattrUID, XattrGID, XattrMode, XattrACL, XattrSize,
+	XattrCopied, XattrMTime, XattrATime, XattrRemote,
+}
 
 // Client moves bytes. PathClient, when implemented, is used instead so the
 // transfer can read the CephFS path directly.
@@ -171,19 +185,27 @@ func TaskShare(self string, live []string, global, local int) int {
 // Remote is the XRootD URL for a file under mount.
 // root://host:1094 and prefix /tape/fs become root://host:1094//tape/fs/<rel>.
 func Remote(endpoint, prefix, mount, path string) (string, error) {
-	if !strings.Contains(endpoint, "://") {
-		return "", fmt.Errorf("archive endpoint %q is not a URL", endpoint)
-	}
 	rel, err := filepath.Rel(filepath.Clean(mount), filepath.Clean(path))
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%s is outside %s", path, mount)
 	}
-	rel = filepath.ToSlash(rel)
+	return RemoteName(endpoint, prefix, rel)
+}
+
+// RemoteName is the XRootD URL for name below prefix.
+func RemoteName(endpoint, prefix, name string) (string, error) {
+	if !strings.Contains(endpoint, "://") {
+		return "", fmt.Errorf("archive endpoint %q is not a URL", endpoint)
+	}
+	name = strings.Trim(filepath.ToSlash(filepath.Clean(name)), "/")
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "../") {
+		return "", fmt.Errorf("archive name %q is not below the prefix", name)
+	}
 	prefix = "/" + strings.Trim(filepath.ToSlash(prefix), "/")
 	if prefix == "/" {
 		prefix = ""
 	}
-	return strings.TrimRight(endpoint, "/") + "/" + prefix + "/" + rel, nil
+	return strings.TrimRight(endpoint, "/") + "/" + prefix + "/" + name, nil
 }
 
 // OnTape reports the seal marker written after a successful upload.
@@ -217,11 +239,14 @@ func Requested(fs fsys.Ops, path string) bool {
 
 // Request is one archive or recall attempt. Rec is the claimed record.
 type Request struct {
-	FS       fsys.Ops
-	Store    store.Store
-	Key      string
-	Rec      record.File
-	Mount    string
+	FS    fsys.Ops
+	Store store.Store
+	Key   string
+	Rec   record.File
+	Mount string
+	// Name is the tape name below Prefix. Empty uses the path relative to
+	// Mount.
+	Name     string
 	Endpoint string
 	Prefix   string
 	UID      int
@@ -231,6 +256,19 @@ type Request struct {
 	Client   Client
 	Lease    time.Duration
 	NodeID   string
+	// Busy reports whether any gateway has the inode open.
+	Busy func(ctx context.Context, dev, ino uint64) bool
+}
+
+func (r Request) remote() (string, error) {
+	if r.Name != "" {
+		return RemoteName(r.Endpoint, r.Prefix, r.Name)
+	}
+	return Remote(r.Endpoint, r.Prefix, r.Mount, r.Rec.Path)
+}
+
+func (r Request) busy(ctx context.Context, info fsys.Info) bool {
+	return r.Busy != nil && r.Busy(ctx, info.Dev, info.Inode)
 }
 
 // Do uploads and seals, or downloads and restores, then stores the result.
@@ -255,39 +293,127 @@ func (r Request) Do(ctx context.Context) error {
 	return r.finish(ctx)
 }
 
+// seal uploads the file, then takes it away from its owner and truncates
+// it. Nothing stops an NFS write, so the file is checked for opens and
+// changes before the upload, after it, and once more after the owner has
+// lost access. Any change rolls the seal back and leaves the bytes in place.
 func (r Request) seal(ctx context.Context) error {
-	info, err := r.FS.Stat(r.Rec.Path)
+	path := r.Rec.Path
+	unlock, err := r.FS.Lock(path)
+	if err != nil {
+		if errors.Is(err, fsys.ErrBusy) {
+			return migrate.ErrBusy
+		}
+		return err
+	}
+	defer func() { _ = unlock() }()
+
+	info, err := r.FS.Stat(path)
 	if err != nil {
 		return err
 	}
-	remote, err := Remote(r.Endpoint, r.Prefix, r.Mount, r.Rec.Path)
+	if !info.Mode.IsRegular() || (r.Rec.Inode != 0 && info.Inode != r.Rec.Inode) {
+		return migrate.ErrSkip
+	}
+	copied, _ := r.FS.Xattr(path, XattrCopied)
+	if copied == "1" && r.lockedDown(info) {
+		if info.Size == 0 {
+			// A crash after the truncate. The tape copy is complete.
+			return r.sealed()
+		}
+		// A crash before the truncate left the file locked down.
+		if err := r.unseal(); err != nil {
+			return err
+		}
+		if info, err = r.FS.Stat(path); err != nil {
+			return err
+		}
+	}
+	// The owner can write user.* xattrs, so seal xattrs on a file this
+	// service has not locked down are stale or forged.
+	r.clearSeal()
+	remote, err := r.remote()
 	if err != nil {
 		return err
 	}
-	copied, _ := r.FS.Xattr(r.Rec.Path, XattrCopied)
-	if !(copied == "1" && info.Size == 0) {
-		if err := r.upload(ctx, remote, r.Rec.Path); err != nil {
-			return err
-		}
-		if err := r.saveIdentity(info); err != nil {
-			return err
-		}
+	if r.busy(ctx, info) {
+		return migrate.ErrOpen
+	}
+	if err := r.upload(ctx, remote, path); err != nil {
+		return err
+	}
+	if after, err := r.FS.Stat(path); err != nil {
+		return err
+	} else if !unchanged(info, after) {
+		return migrate.ErrUnstable
+	}
+	if err := r.saveIdentity(info, remote); err != nil {
+		r.clearSeal()
+		return err
 	}
 	if err := r.lockDown(); err != nil {
+		_ = r.unseal()
 		return err
 	}
-	w, err := r.FS.OpenWrite(r.Rec.Path)
+	if r.busy(ctx, info) {
+		_ = r.unseal()
+		return migrate.ErrOpen
+	}
+	if final, err := r.FS.Stat(path); err != nil || !unchanged(info, final) {
+		_ = r.unseal()
+		if err != nil {
+			return err
+		}
+		return migrate.ErrUnstable
+	}
+	w, err := r.FS.OpenWrite(path)
 	if err != nil {
 		return err
 	}
 	if err := w.Close(); err != nil {
 		return err
 	}
+	return r.sealed()
+}
+
+func (r Request) sealed() error {
+	if err := r.lockDown(); err != nil {
+		return err
+	}
+	if err := r.FS.SetXattr(r.Rec.Path, XattrState, stateOn); err != nil {
+		return err
+	}
 	_ = r.FS.RemoveXattr(r.Rec.Path, XattrArchive)
 	return nil
 }
 
-func (r Request) saveIdentity(info fsys.Info) error {
+// unseal gives a file that was locked down but not truncated back to its
+// owner.
+func (r Request) unseal() error {
+	if err := r.restoreIdentity(); err != nil {
+		return fmt.Errorf("unseal: %w", err)
+	}
+	r.clearSeal()
+	return nil
+}
+
+func (r Request) clearSeal() {
+	for _, name := range sealXattrs {
+		_ = r.FS.RemoveXattr(r.Rec.Path, name)
+	}
+}
+
+// lockedDown reports the owner and mode that only lockDown produces. Only
+// then are the saved identity xattrs trusted.
+func (r Request) lockedDown(info fsys.Info) bool {
+	return info.Uid == r.UID && info.Gid == r.GID && info.Mode.Perm() == 0
+}
+
+func unchanged(a, b fsys.Info) bool {
+	return a.Inode == b.Inode && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
+}
+
+func (r Request) saveIdentity(info fsys.Info, remote string) error {
 	path := r.Rec.Path
 	if acl, err := r.FS.XattrBytes(path, posixACL); err == nil && len(acl) > 0 {
 		if err := r.FS.SetXattr(path, XattrACL, base64.StdEncoding.EncodeToString(acl)); err != nil {
@@ -297,10 +423,12 @@ func (r Request) saveIdentity(info fsys.Info) error {
 	pairs := [][2]string{
 		{XattrUID, strconv.Itoa(info.Uid)},
 		{XattrGID, strconv.Itoa(info.Gid)},
-		{XattrMode, strconv.FormatUint(uint64(info.Mode.Perm()), 8)},
+		{XattrMode, strconv.FormatUint(uint64(unixMode(info.Mode)), 8)},
 		{XattrSize, strconv.FormatInt(info.Size, 10)},
+		{XattrMTime, strconv.FormatInt(info.ModTime.UnixNano(), 10)},
+		{XattrATime, strconv.FormatInt(info.AccessTime.UnixNano(), 10)},
+		{XattrRemote, remote},
 		{XattrCopied, "1"},
-		{XattrState, stateOn},
 	}
 	for _, p := range pairs {
 		if err := r.FS.SetXattr(path, p[0], p[1]); err != nil {
@@ -308,6 +436,36 @@ func (r Request) saveIdentity(info fsys.Info) error {
 		}
 	}
 	return nil
+}
+
+// unixMode and goMode convert between os.FileMode and the octal st_mode
+// permission bits, including setuid 04000, setgid 02000, and sticky 01000.
+func unixMode(m os.FileMode) uint32 {
+	v := uint32(m.Perm())
+	if m&os.ModeSetuid != 0 {
+		v |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		v |= 0o2000
+	}
+	if m&os.ModeSticky != 0 {
+		v |= 0o1000
+	}
+	return v
+}
+
+func goMode(v uint64) os.FileMode {
+	m := os.FileMode(v & 0o777)
+	if v&0o4000 != 0 {
+		m |= os.ModeSetuid
+	}
+	if v&0o2000 != 0 {
+		m |= os.ModeSetgid
+	}
+	if v&0o1000 != 0 {
+		m |= os.ModeSticky
+	}
+	return m
 }
 
 func (r Request) lockDown() error {
@@ -324,9 +482,18 @@ func (r Request) restore(ctx context.Context) error {
 	if !OnTape(r.FS, path) {
 		return fmt.Errorf("%s is not archived", path)
 	}
-	remote, err := Remote(r.Endpoint, r.Prefix, r.Mount, path)
+	info, err := r.FS.Stat(path)
 	if err != nil {
 		return err
+	}
+	if !r.lockedDown(info) {
+		return fmt.Errorf("%w: %s carries the archive marker but was not sealed by this service", migrate.ErrSkip, path)
+	}
+	remote, err := r.FS.Xattr(path, XattrRemote)
+	if err != nil || remote == "" {
+		if remote, err = r.remote(); err != nil {
+			return err
+		}
 	}
 	pool := r.ColdPool
 	if r.Rec.RecallTo == "performance" {
@@ -353,9 +520,9 @@ func (r Request) restore(ctx context.Context) error {
 	if err := r.restoreIdentity(); err != nil {
 		return err
 	}
-	for _, name := range []string{XattrRecall, XattrState, XattrUID, XattrGID, XattrMode, XattrACL, XattrSize, XattrCopied, XattrArchive} {
-		_ = r.FS.RemoveXattr(path, name)
-	}
+	r.clearSeal()
+	_ = r.FS.RemoveXattr(path, XattrRecall)
+	_ = r.FS.RemoveXattr(path, XattrArchive)
 	return nil
 }
 
@@ -389,7 +556,23 @@ func (r Request) restoreIdentity() error {
 	if err := r.FS.Chown(path, uid, gid); err != nil {
 		return err
 	}
-	return r.FS.Chmod(path, os.FileMode(mode))
+	if err := r.FS.Chmod(path, goMode(mode)); err != nil {
+		return err
+	}
+	mtime, merr := r.num64(XattrMTime)
+	atime, aerr := r.num64(XattrATime)
+	if merr != nil || aerr != nil {
+		return nil
+	}
+	return r.FS.Chtimes(path, time.Unix(0, atime), time.Unix(0, mtime))
+}
+
+func (r Request) num64(name string) (int64, error) {
+	v, err := r.FS.Xattr(r.Rec.Path, name)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 }
 
 func (r Request) num(name string) (int, error) {

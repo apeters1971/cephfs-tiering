@@ -232,6 +232,73 @@ func TestRecoverClearsFreezeWhenRenameDidNotHappen(t *testing.T) {
 	}
 }
 
+func TestDoKeepsOwnerModeACLXattrsAndTimes(t *testing.T) {
+	fs, _, rec, d := setup(t)
+	atime, mtime := time.Unix(1_000, 0), time.Unix(2_000, 0)
+	fs.SetTimes(srcPath, atime, mtime)
+	if err := fs.Chown(srcPath, 10, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Chmod(srcPath, 0o640|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SetXattrBytes(srcPath, posixACL, []byte("acl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SetXattr(srcPath, "user.project", "atlas"); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := Do(context.Background(), d, rec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := fs.Stat(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Inode == 7 {
+		t.Fatal("inode was not replaced")
+	}
+	if info.Uid != 10 || info.Gid != 20 || info.Mode&(os.ModePerm|os.ModeSetgid) != 0o640|os.ModeSetgid {
+		t.Fatalf("identity uid=%d gid=%d mode=%v", info.Uid, info.Gid, info.Mode)
+	}
+	if !info.ModTime.Equal(mtime) || !info.AccessTime.Equal(atime) || out.MTime != mtime.UnixNano() {
+		t.Fatalf("times atime=%v mtime=%v record=%d", info.AccessTime, info.ModTime, out.MTime)
+	}
+	if acl, err := fs.XattrBytes(srcPath, posixACL); err != nil || string(acl) != "acl" {
+		t.Fatalf("acl %q %v", acl, err)
+	}
+	if v, err := fs.Xattr(srcPath, "user.project"); err != nil || v != "atlas" {
+		t.Fatalf("user xattr %q %v", v, err)
+	}
+}
+
+func TestDoWithoutImmutableFlagChecksOpensBeforeRename(t *testing.T) {
+	fs, _, rec, d := setup(t)
+	fs.NoImmutable = true
+	if _, _, err := Do(context.Background(), d, rec, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	fs, _, rec, d = setup(t)
+	fs.NoImmutable = true
+	calls := 0
+	d.Busy = func(context.Context, uint64, uint64) bool {
+		calls++
+		return calls == 3
+	}
+	_, _, err := Do(context.Background(), d, rec, 1)
+	if !errors.Is(err, ErrOpen) {
+		t.Fatalf("err %v after %d checks", err, calls)
+	}
+	if fs.Renames != 0 {
+		t.Fatalf("renames %d", fs.Renames)
+	}
+	if readAll(t, fs, srcPath) != payload {
+		t.Fatal("source changed")
+	}
+}
+
 type failCAS struct{ store.Store }
 
 func (failCAS) CAS(context.Context, string, []byte, uint64) (uint64, error) {

@@ -113,6 +113,9 @@ type ArchiveConfig struct {
 	MaxTasks    int    `yaml:"max_tasks"`
 	GlobalTasks int    `yaml:"global_tasks"`
 	Bin         string `yaml:"bin"`
+	// Checksum is the xrdcp checksum compared on every transfer.
+	// Defaults to adler32; "none" turns the check off.
+	Checksum string `yaml:"checksum"`
 }
 
 // ArchivePolicy selects files for tape. AccessAge, ModifyAge, size, prefixes,
@@ -292,6 +295,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Archive.MaxTasks == 0 {
 		c.Archive.MaxTasks = 1
 	}
+	if c.Archive.Checksum == "" {
+		c.Archive.Checksum = "adler32"
+	}
 	if c.Archive.Bin == "" {
 		c.Archive.Bin = "xrdcp"
 	}
@@ -423,6 +429,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("temp_dir and hold_dir follow each entry of mounts")
 		}
 		seen := map[string]bool{}
+		names := map[string]string{}
 		for _, m := range c.Mounts {
 			if !filepath.IsAbs(m) {
 				return fmt.Errorf("mounts entry %q must be an absolute path", m)
@@ -431,6 +438,11 @@ func (c Config) Validate() error {
 				return fmt.Errorf("mounts entry %q is repeated", m)
 			}
 			seen[m] = true
+			base := filepath.Base(m)
+			if prev, ok := names[base]; ok {
+				return fmt.Errorf("mounts %q and %q share the name %q, which names their tape directory", prev, m, base)
+			}
+			names[base] = m
 		}
 	}
 	switch c.Probe {

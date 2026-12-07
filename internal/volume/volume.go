@@ -43,6 +43,22 @@ func Containing(mounts []string, path string) (string, bool) {
 	return best, true
 }
 
+// Index is the position in mounts of the mount Containing path. Every
+// gateway shares the config, so the index names the same CephFS on all of
+// them while the device numbers can differ.
+func Index(mounts []string, path string) (int, bool) {
+	m, ok := Containing(mounts, path)
+	if !ok {
+		return 0, false
+	}
+	for i, cand := range mounts {
+		if filepath.Clean(cand) == m {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 // Place returns path expressed on one of the configured CephFS mounts.
 // A path that is already under one of them is returned unchanged. A path
 // reached through a bind mount is rewritten using the mount table.

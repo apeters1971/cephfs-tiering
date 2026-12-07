@@ -14,6 +14,9 @@ var (
 	ErrBusy      = errors.New("file is busy")
 	ErrImmutable = errors.New("file is immutable")
 	ErrLayout    = errors.New("cold pool layout was not set before write")
+	// ErrUnsupported is returned by SetImmutable on a filesystem without the
+	// inode flag. CephFS does not implement it (Ceph tracker #10679).
+	ErrUnsupported = errors.New("immutable flag is not supported")
 )
 
 // Info is the subset of stat the migrator compares across the swap.
@@ -28,6 +31,8 @@ type Info struct {
 	Uid        int
 	Gid        int
 }
+
+const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
 // LayoutPoolXattr is the CephFS pool that holds a file's bytes.
 const LayoutPoolXattr = "ceph.file.layout.pool"
@@ -72,8 +77,12 @@ type Ops interface {
 	// XattrBytes and SetXattrBytes keep a raw value such as a POSIX ACL.
 	XattrBytes(path, name string) ([]byte, error)
 	SetXattrBytes(path, name string, val []byte) error
+	// ListXattr names every extended attribute on path.
+	ListXattr(path string) ([]string, error)
 	Chown(path string, uid, gid int) error
+	// Chmod keeps the permission bits plus setuid, setgid, and sticky.
 	Chmod(path string, mode os.FileMode) error
+	Chtimes(path string, atime, mtime time.Time) error
 	// Usage reports capacity for the filesystem that holds path.
 	Usage(path string) (Usage, error)
 }

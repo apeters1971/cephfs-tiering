@@ -44,7 +44,11 @@ const (
 // files for the in-flight attempt and is kept on the cold record until the
 // hold link has been removed.
 type File struct {
-	Path   string `json:"path"`
+	Path string `json:"path"`
+	// Vol is the index of the CephFS mount in the config's mount list.
+	// Dev is that filesystem's device number on the gateway that wrote the
+	// record. Another gateway can see a different number for it.
+	Vol    int    `json:"vol"`
 	Dev    uint64 `json:"dev"`
 	Inode  uint64 `json:"inode"`
 	Size   int64  `json:"size"`
@@ -66,8 +70,10 @@ type File struct {
 	Seen        int64  `json:"seen,omitempty"`
 }
 
-func FileKey(dev, ino uint64) string {
-	return fmt.Sprintf("file.%d.%d", dev, ino)
+// FileKey names a file by volume index and inode. The device number is not
+// part of the key because it is not the same on every gateway.
+func FileKey(vol int, ino uint64) string {
+	return fmt.Sprintf("file.%d.%d", vol, ino)
 }
 
 func GatewayKey(id string) string {

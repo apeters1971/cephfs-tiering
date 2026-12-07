@@ -29,7 +29,7 @@ func ParseEvent(b []byte) (probe.Event, error) {
 	path := string(bytes.TrimRight(raw, "\x00"))
 	return probe.Event{
 		Inode:   binary.LittleEndian.Uint64(b[0:8]),
-		Dev:     binary.LittleEndian.Uint64(b[8:16]),
+		Dev:     userDev(binary.LittleEndian.Uint64(b[8:16])),
 		Size:    int64(binary.LittleEndian.Uint64(b[16:24])),
 		PID:     binary.LittleEndian.Uint32(b[24:28]),
 		Op:      probe.Op(binary.LittleEndian.Uint32(b[28:32])),

@@ -45,7 +45,11 @@ The online close path only demotes. Fullness only demotes. Reconcile is what mov
 
 **By hand.** `cephfs-tiering migrate -to capacity` (alias `warm`) or `-to performance` (alias `hot`) queues one file and skips the size, extension, and age rules. `-to performance` copies it onto `hot_pool`. `enqueue` is a demotion onto the capacity pool. The gateway that owns the inode claims the record; this does not have to be the machine where the command was run.
 
-**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there, under `archive.prefix` plus its path relative to the CephFS mount that holds it, when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint. After the upload the inode is owned by `archive.uid`:`archive.gid`, mode `000`, with no POSIX ACL. The previous uid, gid, mode, and ACL are stored in `user.cephfs.tier.*`. NFS and unprivileged CephFS clients then get `EACCES`. Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity, and clears the request. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
+**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. The tape name is `archive.prefix` plus the path relative to the CephFS mount that holds it. With `mounts`, the mount's base name comes first (`/dhome03/a/alice/f` becomes `<prefix>/dhome03/a/alice/f`), so the mount base names must be distinct. The URL actually used is stored in `user.cephfs.tier.remote`, and a recall reads it from there. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint.
+
+The seal takes the `flock` and refuses a file that any gateway has open. The upload runs `xrdcp --cksum <archive.checksum>:source` (default `adler32`), so the tape copy is verified end to end; `checksum: none` turns that off. If the file's inode, size, or mtime changed during the upload, the attempt is retried. Otherwise the previous uid, gid, mode, ACL, size, atime, and mtime are stored in `user.cephfs.tier.*`, and the inode is given to `archive.uid`:`archive.gid` with mode `000` and no POSIX ACL. The open check and the stat are repeated after that. A change at that point restores the owner and drops the saved xattrs, and the file stays on disk. Only then is the file truncated to size 0. NFS and unprivileged CephFS clients get `EACCES` from then on. A writer that already holds a descriptor and writes between the last check and the truncate loses that write. The window is one stat and one truncate long.
+
+Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity and times, and clears the request. A file owner can write `user.*` xattrs, so the saved identity is trusted only on an inode that is owned by `archive.uid`:`archive.gid` with mode `000`, which only the seal produces. Saved `user.cephfs.tier.*` values on any other file are discarded. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
 
 **Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under `mount`. With `mount` set to `/cern/home`, level 2 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
 
@@ -65,7 +69,7 @@ internal/volume             map a bind-mount path onto its CephFS mount
 internal/fsys               filesystem operations, and an in-memory fake for tests
 internal/policy             extension, size, age, and fullness rules
 internal/scan               CephFS rctime tree walk
-internal/migrate            copy, freeze, rename, rollback, crash recovery
+internal/migrate            copy, metadata, rename, rollback, crash recovery
 internal/archive            XRootD upload, seal, and recall
 internal/manual             records queued by the migrate command
 internal/backup             per-directory hpack full, incremental, and merge
@@ -97,7 +101,9 @@ The eBPF program (`internal/probe/bpf/probe.c`) attaches fentry probes to `vfs_o
 
 Fanotify puts a filesystem mark (`FAN_MARK_FILESYSTEM`) with `FAN_OPEN|FAN_CLOSE` on each CephFS, which also covers its bind mounts, and keeps the same open accounting in userspace. If the kernel refuses that mark, it falls back to a mount mark, which works only for a single mount. It ignores threads whose TGID is this process, and it ignores paths that end in ` (deleted)`.
 
-Before a copy, and again after the freeze, the agent asks whether the inode is still open. It checks the local probe and sends `cephfs.tiering.open.<id>` to every other live gateway (300 ms). A timeout, a parse error, or any answer other than `0` is treated as open, and the migration waits.
+Before a copy, after the size has settled, and once more just before the rename or the tape truncate, the agent asks whether the inode is still open. It checks the local probe and sends `<vol> <ino>` on `cephfs.tiering.isopen.<id>` to every other live gateway (300 ms). `<vol>` is the position of the CephFS in `mounts`, because device numbers for the same CephFS can differ from gateway to gateway; each gateway maps the index to its own device number. A timeout, a parse error, an unknown volume, or any answer other than `0` is treated as open, and the migration waits. Gateways on a release that used `cephfs.tiering.open.<id>` do not answer on the new subject, so during a rolling upgrade migrations pause until every gateway runs the same version.
+
+The eBPF map is keyed by the kernel's `s_dev`, and `stat` reports a differently encoded `st_dev` once a minor number reaches 256. The probe converts between the two encodings, so its device numbers match `stat`.
 
 ## Policies
 
@@ -119,7 +125,7 @@ The walk has its own size and extension fields. `policy.offline.hot_extensions` 
 
 Each process embeds a NATS server and a JetStream KV bucket named `tiering`.
 
-- `file.<dev>.<ino>` is one file. Values are JSON (`internal/record`).
+- `file.<vol>.<ino>` is one file. `<vol>` is the index of its CephFS in `mounts` (0 with a single `mount`), so every gateway computes the same key. Values are JSON (`internal/record`). Records written by a release that keyed files by device number are not migrated; those files are queued again under the new key.
 - `gw.<id>` is that gateway's heartbeat, rewritten every 2 seconds.
 - `scan.<sha256>` is one directory's `ceph.dir.rctime` and the policy stamp from the offline walk.
 - `bk.<sha256>` is one backup tree: its owning gateway, current full and incremental, and next run.
@@ -140,7 +146,7 @@ With three or more `nats.peers` the bucket is created with 3 replicas. A quorum 
 | `archive` | Waiting to be copied to tape. |
 | `recall` | Waiting to come back from tape. `recall_to` is `performance` or `capacity`. |
 | `claimed` | A gateway owns it and holds a lease. |
-| `migrating` | Freeze finished; the rename is in progress. `frozen_size` and `frozen_mtime` are the snapshot. |
+| `migrating` | Size and mtime settled; the rename is in progress. `frozen_size` and `frozen_mtime` are the snapshot. |
 | `cold` | The path now names the `cold_pool` file, after a demotion or a recall to capacity. `inode` is the new inode. |
 | `promoted` | The path now names the `hot_pool` file, after a promotion or a recall to performance. |
 | `archived` | The bytes are on tape and the inode is sealed. |
@@ -153,28 +159,29 @@ With three or more `nats.peers` the bucket is created with 3 replicas. A quorum 
 
 Live gateways are the heartbeats younger than 6 seconds. The preferred owner is `inode %` the sorted list of those ids. Any other live gateway may claim the file once it has been waiting for `orphan_after` (default 15s). A gateway that stops heartbeating disappears from the list, and its files become claimable by the rest.
 
-A claim is one compare-and-swap that sets `claimed`, a new fence, the owner, and a lease of `lock_ttl` (default 30s). The lease is extended during the copy whenever a third of the TTL has elapsed. `gateway.max_tasks` (default 2) is how many claims this process runs at once. The pending queue holds at most 100,000 keys; a sweep every 5 seconds puts `hot` records back on it.
+A claim is one compare-and-swap that sets `claimed`, a new fence, the owner, and a lease of `lock_ttl` (default 30s). The lease is extended whenever a third of the TTL has elapsed: while the claim waits for a token from the files-per-second budget, during the copy, and during a tape transfer. `gateway.max_tasks` (default 2) is how many claims this process runs at once. The pending queue holds at most 100,000 keys; a sweep every 5 seconds puts `hot` records back on it.
 
 `ErrBusy`, `ErrOpen`, and cancellation retry after 2 seconds and do not increment `attempts`. `ErrUnstable` and `ErrRaced` do increment `attempts` and use the same backoff as other failures: `(attempts+1) * 10s`, at least 2 seconds and at most 5 minutes.
 
 ## The swap
 
-An advisory lock is the lease between migrators. It is not the write barrier. knfsd does not apply `flock` to an ordinary NFS `WRITE`, and a lock on one gateway does not stop a writer on another. The immutable flag does stop writers on every CephFS client, including descriptors that are already open. It also rejects `rename` and `unlink`, so it is held only while size and mtime settle.
+An advisory lock is the lease between migrators. It is not the write barrier. knfsd does not apply `flock` to an ordinary NFS `WRITE`, and a lock on one gateway does not stop a writer on another. CephFS does not implement the immutable inode flag either (`FS_IOC_SETFLAGS` returns `ENOTTY`, Ceph tracker #10679). The barrier is therefore the cluster-wide open check, the wait for a stable size and mtime, and the hold-link comparison after the rename. On a filesystem that has the flag, it is also set while size and mtime settle.
 
 `migrate.Do` does the following:
 
 1. Take `flock(LOCK_EX|LOCK_NB)` on the source. `EWOULDBLOCK` means another migrator has it. If the filesystem does not support the lock, the attempt fails closed.
 2. Copy to `<temp_dir>/<fence>.tmp` in 128 KiB chunks, paced by this node's byte budget. `ceph.file.layout.pool` is set to `cold_pool` before the first byte, because a CephFS layout cannot change after data exists. Startup also sets `ceph.dir.layout.pool` on the temp directory.
 3. Hardlink the source to `<hold_dir>/<fence>.hold`. The extra link keeps the original inode alive across the rename, which is what makes a rollback possible. The link count is 2 until the hold is removed.
-4. Set the immutable flag and wait `stable_window` (default 2s), up to 3 times, until two stats agree on inode, size, and mtime. If the file changed during the first copy, recopy under the freeze. The lease record is then stored as `migrating` with the frozen size and mtime.
-5. Clear the flag. Stat again, and re-read the KV record. If the file moved, or the fence, owner, or lease was lost, stop before the rename.
-6. `rename` the temp file onto the path. Both names are on the same mount point. Readers see either the old inode or the complete cold file. Linux returns `EXDEV` across two mount points of the same CephFS, so a letter bind mount is rewritten onto the CephFS mount before this step.
-7. Stat the hold link. If size, mtime, or inode differ from the frozen snapshot, a write landed after the flag was cleared: `rename` the hold back over the path and retry. If that restore fails, the hold file is kept and the error is `ErrRollback`.
-8. On a match, store `cold` (owner cleared, fence still set), remove the hold, sync the parent directory, then clear the fence. If the fence-clear compare-and-swap fails, the file is already cold and the call still succeeds; a later sweep drops a leftover hold.
+4. Set the immutable flag if the filesystem has one; on CephFS this step is skipped. Wait `stable_window` (default 2s), up to 3 times, until two stats agree on inode, size, and mtime. If the file changed during the first copy, recopy it.
+5. Give the temp file the source's owner, `user.*` xattrs, POSIX ACL, mode (including setuid, setgid, and sticky), and finally its atime and mtime. Ceph layout xattrs are not copied. The ctime of the new inode is the time of the swap. The lease record is then stored as `migrating` with the frozen size and mtime.
+6. Ask every gateway whether the file is open, clear the flag if it was set, and re-read the KV record. Without the flag the open check is repeated right before the rename. Stat again. If the file moved, is open, or the fence, owner, or lease was lost, stop before the rename.
+7. `rename` the temp file onto the path. Both names are on the same mount point. Readers see either the old inode or the complete cold file. Linux returns `EXDEV` across two mount points of the same CephFS, so a letter bind mount is rewritten onto the CephFS mount before this step.
+8. Stat the hold link. If size, mtime, or inode differ from the frozen snapshot, a write landed after the last check: `rename` the hold back over the path and retry. If that restore fails, the hold file is kept and the error is `ErrRollback`.
+9. On a match, store `cold` (owner cleared, fence still set), remove the hold, sync the parent directory, then clear the fence. If the fence-clear compare-and-swap fails, the file is already cold and the call still succeeds; a later sweep drops a leftover hold.
 
 A client that still has the pre-rename NFSv3 filehandle cached receives `ESTALE` and looks the name up again. That is a visible error, not a torn file.
 
-Writers are blocked only during the freeze, plus a recopy if one is needed. They are not blocked during the first copy. If the process dies while the flag is set, writers stay blocked until `lock_ttl` expires. The next sweep calls `migrate.Recover`, which clears the flag. If the hold link shows the original and the path inode has changed, recovery renames the hold back. If the swap completed and the snapshot matches, the record is marked `cold`. Otherwise it returns to `hot` and the temp and hold files are removed.
+Writers are never blocked on CephFS. A write that starts while the file is being copied changes its size or mtime, and the attempt either recopies or retries. On a filesystem with the flag, writers are blocked while size and mtime settle, and if the process dies while the flag is set they stay blocked until `lock_ttl` expires. The next sweep calls `migrate.Recover`, which clears the flag. If the hold link shows the original and the path inode has changed, recovery renames the hold back. If the swap completed and the snapshot matches, the record is marked `cold`. Otherwise it returns to `hot` and the temp and hold files are removed.
 
 A write that arrives after the hold has been observed to match, and before it is unlinked, can still be lost. That window is one stat and one unlink, and the open check above is what keeps it empty when every gateway answers. A same-length overwrite that does not change mtime is not detected. CephFS and NFS normally update mtime. Size and mtime are the check; there is no content hash.
 
@@ -200,7 +207,7 @@ The byte limiter is a token bucket with one second of burst. The file limiter is
 
 One process runs on each gateway, and every gateway uses the same file.
 
-**Mounts.** `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto its CephFS mount before the rename, because Linux `rename` cannot cross mount points, even two mounts of the same filesystem. Leave `mounts` out when `mount` is itself the only CephFS.
+**Mounts.** `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto its CephFS mount before the rename, because Linux `rename` cannot cross mount points, even two mounts of the same filesystem. The rewrite uses `/proc/self/mountinfo`, which is re-read on every sweep and whenever a path does not map, so a bind mount added while the daemon runs is picked up. The order of `mounts` is part of every record key and must be the same on all gateways. Leave `mounts` out when `mount` is itself the only CephFS.
 
 **Scratch directories.** Each CephFS gets `.tiering/tmp` and `.tiering/hold` at its top, for example `/dhome00/.tiering/tmp`. Files there are never migrated. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips it. The backup image directory gets the same marker at its top level. `temp_dir` and `hold_dir` override the paths only when `mounts` is omitted, and must then be on `mount`.
 
@@ -285,6 +292,8 @@ archive:
   max_tasks: 2
   global_tasks: 4
   bin: xrdcp
+  # Compared on every transfer by xrdcp --cksum <type>:source; none disables.
+  checksum: adler32
 
 # One hpack archive per directory at this depth under the mount.
 # Level 2 is /cern/home/<letter>/<user>.
@@ -316,7 +325,7 @@ dashboard:
 
 # Wait this long after the file was last seen before claiming it.
 min_idle: 30s
-# Size and mtime must stay unchanged for this long while the file is immutable.
+# Size and mtime must stay unchanged for this long before the swap.
 stable_window: 2s
 # Lease on a claimed file. A dead migrator is recovered after this.
 lock_ttl: 30s
@@ -375,7 +384,7 @@ make bpf
 
 The GitHub workflow `.github/workflows/rpm.yml` builds an EL9 RPM on each push to `main`, on tags `v*`, and on pull requests. It compiles the agent and the eBPF object inside Rocky Linux 9, for `x86_64` and `aarch64`, and uploads the packages as artifacts. A tag also attaches them to the GitHub release.
 
-On a Linux host with `rpmbuild`, `clang`, `bpftool`, Go 1.27, and kernel BTF:
+On EL9, `libbpf-devel` is in the CRB repository, which is disabled by default: `dnf config-manager --set-enabled crb`. Then, on a Linux host with `rpmbuild`, `clang`, `bpftool`, `libbpf-devel`, Go 1.27, and kernel BTF:
 
 ```
 make rpm
@@ -396,7 +405,7 @@ The package reloads systemd and does not enable the service. The shipped config 
 systemctl enable --now cephfs-tiering
 ```
 
-The unit runs as root. Root covers the probe, the immutable ioctl, and the Ceph layout xattrs. The same operations need `CAP_SYS_ADMIN`, `CAP_BPF`, `CAP_PERFMON`, `CAP_LINUX_IMMUTABLE`, `CAP_FOWNER`, and `CAP_DAC_OVERRIDE` if the unit is later run as a non-root user.
+The unit runs as root. Root covers the probe, the Ceph layout xattrs, and giving the new inode its owner, ACL, and times. The same operations need `CAP_SYS_ADMIN`, `CAP_BPF`, `CAP_PERFMON`, `CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`, and `CAP_DAC_OVERRIDE` if the unit is later run as a non-root user. `CAP_LINUX_IMMUTABLE` matters only on a filesystem that has the immutable flag.
 
 ```
 cephfs-tiering run -c /etc/cephfs-tiering/config.yaml

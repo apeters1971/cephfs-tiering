@@ -21,7 +21,7 @@ func TestQueueDemoteAndPromote(t *testing.T) {
 	st := memstore.New()
 	ctx := context.Background()
 	seen := time.Unix(10, 0)
-	key, err := Queue(ctx, st, "/mnt/a", info(), record.TargetCold, "", seen)
+	key, err := Queue(ctx, st, "/mnt/a", 1, info(), record.TargetCold, "", seen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestQueueDemoteAndPromote(t *testing.T) {
 	if got.State != record.StateHot || got.Target != record.TargetCold || !got.Force {
 		t.Fatalf("demote %#v", got)
 	}
-	if _, err := Queue(ctx, st, "/mnt/a", info(), record.TargetHot, "performance", seen); err != nil {
+	if _, err := Queue(ctx, st, "/mnt/a", 1, info(), record.TargetHot, "performance", seen); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err = st.Get(ctx, key)
@@ -63,20 +63,20 @@ func TestQueueRefusesInProgress(t *testing.T) {
 	if _, err := st.Create(ctx, record.FileKey(1, 7), buf); err != nil {
 		t.Fatal(err)
 	}
-	_, err = Queue(ctx, st, "/mnt/a", info(), "hot", "performance", time.Now())
+	_, err = Queue(ctx, st, "/mnt/a", 1, info(), "hot", "performance", time.Now())
 	if !errors.Is(err, ErrInProgress) {
 		t.Fatal(err)
 	}
 }
 
 func TestQueueRejectsTarget(t *testing.T) {
-	_, err := Queue(context.Background(), memstore.New(), "/mnt/a", info(), "nope", "", time.Now())
+	_, err := Queue(context.Background(), memstore.New(), "/mnt/a", 1, info(), "nope", "", time.Now())
 	if !errors.Is(err, ErrTarget) {
 		t.Fatal(err)
 	}
 	dir := info()
 	dir.Mode = os.ModeDir
-	_, err = Queue(context.Background(), memstore.New(), "/mnt/a", dir, "cold", "", time.Now())
+	_, err = Queue(context.Background(), memstore.New(), "/mnt/a", 1, dir, "cold", "", time.Now())
 	if err == nil || errors.Is(err, store.ErrNotFound) {
 		t.Fatal(err)
 	}

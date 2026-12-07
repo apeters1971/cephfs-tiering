@@ -3,13 +3,16 @@ package archive
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"cephfs-tiering/internal/fsys"
+	"cephfs-tiering/internal/migrate"
 	"cephfs-tiering/internal/record"
 	"cephfs-tiering/internal/store/memstore"
 )
@@ -101,6 +104,8 @@ func TestSealAndRecall(t *testing.T) {
 	fs := fsys.NewMem()
 	const path = "/mnt/data/old.dat"
 	fs.Seed(path, 1, 9, []byte("payload-bytes"))
+	mtime := time.Unix(3_000, 0)
+	fs.SetTimes(path, time.Unix(4_000, 0), mtime)
 	if err := fs.Chown(path, 10, 20); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +177,10 @@ func TestSealAndRecall(t *testing.T) {
 	if err := fs.SetXattr(path, XattrRecall, "performance"); err != nil {
 		t.Fatal(err)
 	}
+	if remote, _ := fs.Xattr(path, XattrRemote); remote != "root://eos:1094//tape/data/old.dat" {
+		t.Fatalf("saved remote %q", remote)
+	}
+
 	rec = got
 	rec.State = record.StateClaimed
 	rec.Target = record.TargetRecall
@@ -183,6 +192,8 @@ func TestSealAndRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Rec = rec
+	// A changed prefix must not lose the file: recall reads the saved URL.
+	req.Prefix = "/elsewhere"
 	if err := req.Do(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +203,14 @@ func TestSealAndRecall(t *testing.T) {
 	}
 	if info.Size != int64(len("payload-bytes")) || info.Uid != 10 || info.Gid != 20 || info.Mode.Perm() != 0o640 {
 		t.Fatalf("restored %+v", info)
+	}
+	if !info.ModTime.Equal(mtime) {
+		t.Fatalf("mtime %v", info.ModTime)
+	}
+	for _, name := range sealXattrs {
+		if _, err := fs.Xattr(path, name); err == nil {
+			t.Fatalf("%s remains after recall", name)
+		}
 	}
 	if fs.LayoutPool(path) != "hot" {
 		t.Fatalf("pool %s", fs.LayoutPool(path))
@@ -209,5 +228,117 @@ func TestSealAndRecall(t *testing.T) {
 	body := tape.files["root://eos:1094//tape/data/old.dat"]
 	if string(body) != "payload-bytes" {
 		t.Fatalf("tape copy %q", body)
+	}
+}
+
+func sealSetup(t *testing.T) (*fsys.Mem, *memTape, Request) {
+	t.Helper()
+	fs := fsys.NewMem()
+	const path = "/mnt/data/old.dat"
+	fs.Seed(path, 1, 9, []byte("payload-bytes"))
+	if err := fs.Chown(path, 10, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	st := memstore.New()
+	rec := record.File{
+		Path: path, Inode: 9, Size: 13, State: record.StateClaimed,
+		Target: record.TargetArchive, Owner: "gw1", Fence: "abc",
+	}
+	buf, err := rec.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := record.FileKey(0, 9)
+	if _, err := st.Create(context.Background(), key, buf); err != nil {
+		t.Fatal(err)
+	}
+	tape := &memTape{}
+	return fs, tape, Request{
+		FS: fs, Store: st, Key: key, Rec: rec,
+		Mount: "/mnt", Endpoint: "root://eos:1094", Prefix: "/tape",
+		UID: 4711, GID: 4711, ColdPool: "cold", HotPool: "hot",
+		Client: tape, NodeID: "gw1",
+	}
+}
+
+func assertUntouched(t *testing.T, fs *fsys.Mem, path string) {
+	t.Helper()
+	info, err := fs.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size != 13 || info.Uid != 10 || info.Gid != 20 || info.Mode.Perm() != 0o640 {
+		t.Fatalf("file changed: %+v", info)
+	}
+	if OnTape(fs, path) {
+		t.Fatal("file is marked archived")
+	}
+	for _, name := range sealXattrs {
+		if _, err := fs.Xattr(path, name); err == nil {
+			t.Fatalf("%s left behind", name)
+		}
+	}
+}
+
+func TestSealRefusesAnOpenFile(t *testing.T) {
+	fs, tape, req := sealSetup(t)
+	req.Busy = func(context.Context, uint64, uint64) bool { return true }
+	if err := req.Do(context.Background()); !errors.Is(err, migrate.ErrOpen) {
+		t.Fatalf("err %v", err)
+	}
+	if len(tape.files) != 0 {
+		t.Fatal("an open file was uploaded")
+	}
+	assertUntouched(t, fs, req.Rec.Path)
+}
+
+func TestSealRollsBackWhenOpenedDuringLockDown(t *testing.T) {
+	fs, _, req := sealSetup(t)
+	calls := 0
+	req.Busy = func(context.Context, uint64, uint64) bool {
+		calls++
+		return calls == 2
+	}
+	if err := req.Do(context.Background()); !errors.Is(err, migrate.ErrOpen) {
+		t.Fatalf("err %v", err)
+	}
+	assertUntouched(t, fs, req.Rec.Path)
+}
+
+func TestSealIgnoresForgedIdentity(t *testing.T) {
+	fs, _, req := sealSetup(t)
+	path := req.Rec.Path
+	for name, v := range map[string]string{XattrCopied: "1", XattrUID: "0", XattrMode: "4755", XattrState: stateOn} {
+		if err := fs.SetXattr(path, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recall := req
+	recall.Rec.Target = record.TargetRecall
+	recall.Rec.RecallTo = "capacity"
+	if err := recall.restore(context.Background()); !errors.Is(err, migrate.ErrSkip) {
+		t.Fatalf("recall of a file not sealed here: %v", err)
+	}
+	if err := req.Do(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if uid, _ := fs.Xattr(path, XattrUID); uid != "10" {
+		t.Fatalf("saved uid %q", uid)
+	}
+	if mode, _ := fs.Xattr(path, XattrMode); mode != "640" {
+		t.Fatalf("saved mode %q", mode)
+	}
+}
+
+func TestXrdcpComparesChecksums(t *testing.T) {
+	got := strings.Join(Xrdcp{Checksum: "adler32"}.args("a", "b"), " ")
+	if got != "-f --cksum adler32:source a b" {
+		t.Fatalf("args %q", got)
+	}
+	if got := strings.Join(Xrdcp{Checksum: "none"}.args("a", "b"), " "); got != "-f a b" {
+		t.Fatalf("args %q", got)
 	}
 }

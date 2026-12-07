@@ -27,6 +27,45 @@ func TestPreferredSpreadsAndOrphans(t *testing.T) {
 	}
 }
 
+func TestTapeNameSeparatesMounts(t *testing.T) {
+	one := &Agent{cfg: config.Config{Mount: "/mnt"}}
+	if got := one.tapeName("/mnt", "/mnt/a/b"); got != "a/b" {
+		t.Fatalf("single mount %q", got)
+	}
+	many := &Agent{cfg: config.Config{Mount: "/cern/home", Mounts: []string{"/dhome00", "/dhome01"}}}
+	if got := many.tapeName("/dhome01", "/dhome01/a/b"); got != "dhome01/a/b" {
+		t.Fatalf("several mounts %q", got)
+	}
+}
+
+func TestHoldLeaseExtendsTheClaim(t *testing.T) {
+	st := memstore.New()
+	ag := &Agent{id: "gw1", store: st, cfg: config.Config{LockTTL: config.Duration(3 * time.Second)}}
+	rec := record.File{Path: "/mnt/a", Owner: "gw1", Fence: "f", State: record.StateClaimed, LeaseUntil: 1}
+	buf, err := rec.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := record.FileKey(0, 1)
+	if _, err := st.Create(context.Background(), key, buf); err != nil {
+		t.Fatal(err)
+	}
+	stop := ag.holdLease(context.Background(), key, rec)
+	time.Sleep(1200 * time.Millisecond)
+	stop()
+	raw, _, err := st.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LeaseUntil <= time.Now().UnixNano() {
+		t.Fatal("lease was not extended while waiting")
+	}
+}
+
 func TestAgentMigratesQueuedFile(t *testing.T) {
 	fs := fsys.NewMem()
 	cfg := config.Config{
@@ -55,7 +94,7 @@ func TestAgentMigratesQueuedFile(t *testing.T) {
 		t.Fatal("claim")
 	}
 	ag.runClaimed(context.Background(), keys[0], rec, rev)
-	raw, _, err := st.Get(context.Background(), record.FileKey(1, 9))
+	raw, _, err := st.Get(context.Background(), record.FileKey(0, 9))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +135,7 @@ func TestScanReconcilePromotesColdFile(t *testing.T) {
 	ag := New(cfg, st, fs, nil, nil, nil)
 	ag.runScan(context.Background())
 
-	raw, _, err := st.Get(context.Background(), record.FileKey(1, 4))
+	raw, _, err := st.Get(context.Background(), record.FileKey(0, 4))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +146,7 @@ func TestScanReconcilePromotesColdFile(t *testing.T) {
 	if got.State != record.StatePromote || got.Target != record.TargetHot || !got.Force {
 		t.Fatalf("fresh file on cold pool: %+v", got)
 	}
-	raw, _, err = st.Get(context.Background(), record.FileKey(1, 5))
+	raw, _, err = st.Get(context.Background(), record.FileKey(0, 5))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +157,7 @@ func TestScanReconcilePromotesColdFile(t *testing.T) {
 	if got.State != record.StateHot || got.Target == record.TargetHot {
 		t.Fatalf("stale file on hot pool: %+v", got)
 	}
-	if _, _, err := st.Get(context.Background(), record.FileKey(1, 6)); err == nil {
+	if _, _, err := st.Get(context.Background(), record.FileKey(0, 6)); err == nil {
 		t.Fatal("a pool that is neither hot nor cold must be left alone")
 	}
 }
@@ -142,13 +181,13 @@ func TestObserveAppliesRealtimePolicy(t *testing.T) {
 		t.Fatalf("queued %d files before the cutoff", n)
 	}
 	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/big.dat", Dev: 1, Inode: 3, Size: 100})
-	if keys := ag.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(1, 3) {
+	if keys := ag.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(0, 3) {
 		t.Fatalf("realtime keys %#v", keys)
 	}
 	fs.SetUsage(1000, 50)
 	full := New(cfg, memstore.New(), fs, nil, nil, nil)
 	full.observe(context.Background(), probe.Candidate{Path: "/mnt/tight.dat", Dev: 1, Inode: 4, Size: 10})
-	if keys := full.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(1, 4) {
+	if keys := full.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(0, 4) {
 		t.Fatalf("fullness keys %#v", keys)
 	}
 }
@@ -191,7 +230,7 @@ func TestScanQueuesTapeAndRecall(t *testing.T) {
 
 	assertState := func(ino uint64, state record.State, target, recall string) {
 		t.Helper()
-		raw, _, err := st.Get(context.Background(), record.FileKey(1, ino))
+		raw, _, err := st.Get(context.Background(), record.FileKey(0, ino))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +245,7 @@ func TestScanQueuesTapeAndRecall(t *testing.T) {
 	assertState(4, record.StateArchive, record.TargetArchive, "")
 	assertState(6, record.StateArchive, record.TargetArchive, "")
 	assertState(7, record.StateRecall, record.TargetRecall, "capacity")
-	if _, _, err := st.Get(context.Background(), record.FileKey(1, 5)); err == nil {
+	if _, _, err := st.Get(context.Background(), record.FileKey(0, 5)); err == nil {
 		t.Fatal("a young file must not be archived by the policy")
 	}
 }

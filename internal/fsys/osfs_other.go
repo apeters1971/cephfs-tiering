@@ -13,7 +13,7 @@ func absentXattr(err error) bool {
 }
 
 func (OS) SetImmutable(string, bool) error {
-	return fmt.Errorf("the immutable inode flag is only available on linux")
+	return ErrUnsupported
 }
 
 func setFileLayout(string, string) error {

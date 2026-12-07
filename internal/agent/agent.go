@@ -67,8 +67,11 @@ type Agent struct {
 	lastFps       int64
 
 	table []volume.Entry
+	devs  map[int]uint64
 	usage map[string]usageSample
 }
+
+const openSubject = "cephfs.tiering.isopen."
 
 type usageSample struct {
 	at   time.Time
@@ -91,7 +94,7 @@ func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats
 		queued: make(map[string]bool),
 	}
 	if cfg.Archive.Endpoint != "" {
-		ag.tape = archive.Xrdcp{Bin: cfg.Archive.Bin}
+		ag.tape = archive.Xrdcp{Bin: cfg.Archive.Bin, Checksum: cfg.Archive.Checksum}
 	}
 	if cfg.Backup.Enabled {
 		ag.backupRun = backup.Command{}
@@ -124,11 +127,9 @@ func (a *Agent) noteBackup(kind string, n int64) {
 
 // Run heartbeats, consumes probe candidates, and migrates until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
-	table, err := volume.Load()
-	if err != nil && len(a.cfg.Mounts) > 0 {
+	if err := a.reloadTable(); err != nil && len(a.cfg.Mounts) > 0 {
 		return err
 	}
-	a.table = table
 	for _, m := range a.cfg.CephMounts() {
 		if err := a.fs.EnsureNoBackup(filepath.Join(m, ".tiering")); err != nil {
 			return err
@@ -139,7 +140,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}
 	if a.nc != nil {
-		sub, err := a.nc.Subscribe("cephfs.tiering.open."+a.id, a.onOpenQuery)
+		sub, err := a.nc.Subscribe(openSubject+a.id, a.onOpenQuery)
 		if err != nil {
 			return err
 		}
@@ -213,14 +214,16 @@ func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
 	if !set.Match(policy.Meta{Name: filepath.Base(c.Path), Size: c.Size}, time.Now()) {
 		return
 	}
-	a.queue(ctx, c)
+	if idx, ok := a.volIndex(c.Path); ok {
+		a.queue(ctx, idx, c)
+	}
 }
 
-func (a *Agent) queue(ctx context.Context, c probe.Candidate) {
-	key := record.FileKey(c.Dev, c.Inode)
+func (a *Agent) queue(ctx context.Context, vol int, c probe.Candidate) {
+	key := record.FileKey(vol, c.Inode)
 	now := time.Now().UnixNano()
 	rec := record.File{
-		Path: c.Path, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
+		Path: c.Path, Vol: vol, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
 		State: record.StateHot, Tier: "hot", Seen: now,
 	}
 	buf, err := rec.Marshal()
@@ -248,6 +251,8 @@ func (a *Agent) queue(ctx context.Context, c probe.Candidate) {
 		return
 	}
 	cur.Path = c.Path
+	cur.Vol = vol
+	cur.Dev = c.Dev
 	cur.Size = c.Size
 	cur.Seen = now
 	cur.State = record.StateHot
@@ -330,7 +335,10 @@ func (a *Agent) jobKind(ctx context.Context, key string) string {
 }
 
 func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ uint64) {
-	if err := a.lim.WaitFile(ctx); err != nil {
+	stop := a.holdLease(ctx, key, rec)
+	err := a.lim.WaitFile(ctx)
+	stop()
+	if err != nil {
 		a.release(ctx, key, rec, err)
 		return
 	}
@@ -340,17 +348,25 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		return
 	}
 	rec.Path = placed
+	if idx, ok := a.volIndex(placed); ok {
+		rec.Vol = idx
+	}
 	if rec.OnTape() {
 		root, ok := a.volumeOf(rec.Path)
 		if !ok {
 			root = a.cfg.Mount
 		}
+		vol := rec.Vol
 		err := archive.Request{
 			FS: a.fs, Store: a.store, Key: key, Rec: rec,
-			Mount: root, Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
+			Mount: root, Name: a.tapeName(root, rec.Path),
+			Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
 			UID: a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
 			HotPool: a.cfg.HotPool, ColdPool: a.cfg.ColdPool,
 			Client: a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
+			Busy: func(ctx context.Context, dev, ino uint64) bool {
+				return a.fileBusy(ctx, vol, dev, ino)
+			},
 		}.Do(ctx)
 		if err != nil {
 			a.log.Warn("archive", "path", rec.Path, "err", err)
@@ -391,20 +407,90 @@ func (a *Agent) deps(key string, rec record.File) migrate.Deps {
 		vol = a.cfg.CephMounts()[0]
 	}
 	temp, hold := a.cfg.Scratch(vol)
+	idx := rec.Vol
 	return migrate.Deps{
 		FS: a.fs, Store: a.store, Key: key, Limiter: a.lim,
 		ColdPool: a.cfg.ColdPool, Pool: pool, TempDir: temp, HoldDir: hold,
 		StableWindow: a.cfg.StableWindow.D(), StableTries: 3,
 		LeaseTTL: a.cfg.LockTTL.D(), MinSize: min, NodeID: a.id,
-		Busy: a.fileBusy,
+		Busy: func(ctx context.Context, dev, ino uint64) bool {
+			return a.fileBusy(ctx, idx, dev, ino)
+		},
 	}
 }
 
-func (a *Agent) fileBusy(ctx context.Context, dev, ino uint64) bool {
+// fileBusy asks the local probe with this gateway's device number and the
+// peers with the volume index, which they map to their own device number.
+func (a *Agent) fileBusy(ctx context.Context, vol int, dev, ino uint64) bool {
 	if a.probe != nil && (a.probe.Degraded() || a.probe.IsOpen(dev, ino)) {
 		return true
 	}
-	return a.peersBusy(ctx, dev, ino)
+	return a.peersBusy(ctx, vol, ino)
+}
+
+// tapeName is the file's name below archive.prefix: the path relative to
+// its CephFS mount. With several mounts the mount's base name comes first,
+// so equal relative paths on different filesystems stay apart.
+func (a *Agent) tapeName(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return ""
+	}
+	if len(a.cfg.Mounts) == 0 {
+		return rel
+	}
+	return filepath.Join(filepath.Base(root), rel)
+}
+
+// holdLease keeps extending the claim until the returned func is called.
+// The rate limiter can hold a claimed file longer than the lease.
+func (a *Agent) holdLease(ctx context.Context, key string, rec record.File) func() {
+	ttl := a.cfg.LockTTL.D()
+	if ttl <= 0 {
+		return func() {}
+	}
+	every := ttl / 3
+	if every < time.Second {
+		every = time.Second
+	}
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-t.C:
+				a.extendLease(ctx, key, rec, ttl)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-exited
+	}
+}
+
+func (a *Agent) extendLease(ctx context.Context, key string, rec record.File, ttl time.Duration) {
+	raw, rev, err := a.store.Get(ctx, key)
+	if err != nil {
+		return
+	}
+	cur, err := record.Unmarshal(raw)
+	if err != nil || cur.Owner != a.id || cur.Fence != rec.Fence {
+		return
+	}
+	cur.LeaseUntil = time.Now().Add(ttl).UnixNano()
+	buf, err := cur.Marshal()
+	if err != nil {
+		return
+	}
+	_, _ = a.store.CAS(ctx, key, buf, rev)
 }
 
 func (a *Agent) release(ctx context.Context, key string, rec record.File, cause error) {
@@ -495,7 +581,7 @@ func (a *Agent) claim(ctx context.Context, key string) (record.File, uint64, boo
 	if !seen.IsZero() && a.cfg.MinIdle.D() > 0 && now.Sub(seen) < a.cfg.MinIdle.D() {
 		return record.File{}, 0, false
 	}
-	if a.fileBusy(ctx, rec.Dev, rec.Inode) {
+	if a.fileBusy(ctx, rec.Vol, a.localDev(rec.Vol, rec.Dev), rec.Inode) {
 		return record.File{}, 0, false
 	}
 	rec.State = record.StateClaimed
@@ -514,6 +600,11 @@ func (a *Agent) claim(ctx context.Context, key string) (record.File, uint64, boo
 }
 
 func (a *Agent) sweep(ctx context.Context) {
+	if len(a.cfg.Mounts) > 0 {
+		if err := a.reloadTable(); err != nil {
+			a.log.Warn("mount table", "err", err)
+		}
+	}
 	kvs, err := a.store.List(ctx, "file.")
 	if err != nil {
 		a.log.Warn("list files", "err", err)
@@ -694,9 +785,13 @@ func (a *Agent) meta(path string, info fsys.Info) policy.Meta {
 // with the offline policy. Otherwise it queues a demotion for a match.
 func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info fsys.Info, now time.Time, full bool) bool {
 	c := probe.Candidate{Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size}
+	vol, ok := a.volIndex(path)
+	if !ok {
+		return false
+	}
 	if a.cfg.Archive.Endpoint != "" {
 		if to, recall, ok := a.tapeAction(path, info, now); ok {
-			return a.queueTape(ctx, c, to, recall)
+			return a.queueTape(ctx, vol, c, to, recall)
 		}
 	}
 	wantCold := set.Match(a.meta(path, info), now)
@@ -704,7 +799,7 @@ func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info 
 		if !wantCold {
 			return false
 		}
-		a.queue(ctx, c)
+		a.queue(ctx, vol, c)
 		return true
 	}
 	onCold, known := a.layoutTier(path)
@@ -717,9 +812,9 @@ func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info 
 		if toHot {
 			target = record.TargetHot
 		}
-		return a.queueDirected(ctx, c, target)
+		return a.queueDirected(ctx, vol, c, target)
 	}
-	a.alignRecord(ctx, c.Dev, c.Inode, wantCold, onCold)
+	a.alignRecord(ctx, vol, c.Inode, wantCold, onCold)
 	return false
 }
 
@@ -778,10 +873,10 @@ func (a *Agent) tapeAction(path string, info fsys.Info, now time.Time) (to, reca
 	return "", "", false
 }
 
-func (a *Agent) queueTape(ctx context.Context, c probe.Candidate, to, recall string) bool {
+func (a *Agent) queueTape(ctx context.Context, vol int, c probe.Candidate, to, recall string) bool {
 	now := time.Now().UnixNano()
 	rec := record.File{
-		Path: c.Path, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
+		Path: c.Path, Vol: vol, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
 		Seen: now, Target: to, RecallTo: recall, Force: true,
 	}
 	switch to {
@@ -798,7 +893,7 @@ func (a *Agent) queueTape(ctx context.Context, c probe.Candidate, to, recall str
 	if err != nil {
 		return false
 	}
-	key := record.FileKey(c.Dev, c.Inode)
+	key := record.FileKey(vol, c.Inode)
 	if _, err := a.store.Create(ctx, key, buf); err == nil {
 		a.enqueue(key)
 		return true
@@ -855,11 +950,11 @@ func (a *Agent) queueTape(ctx context.Context, c probe.Candidate, to, recall str
 	return true
 }
 
-func (a *Agent) queueDirected(ctx context.Context, c probe.Candidate, to string) bool {
+func (a *Agent) queueDirected(ctx context.Context, vol int, c probe.Candidate, to string) bool {
 	promote := to == record.TargetHot
 	now := time.Now().UnixNano()
 	rec := record.File{
-		Path: c.Path, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
+		Path: c.Path, Vol: vol, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
 		Seen: now, Target: record.TargetCold, State: record.StateHot, Tier: "hot",
 	}
 	if promote {
@@ -872,7 +967,7 @@ func (a *Agent) queueDirected(ctx context.Context, c probe.Candidate, to string)
 	if err != nil {
 		return false
 	}
-	key := record.FileKey(c.Dev, c.Inode)
+	key := record.FileKey(vol, c.Inode)
 	if _, err := a.store.Create(ctx, key, buf); err == nil {
 		a.enqueue(key)
 		return true
@@ -935,8 +1030,8 @@ func (a *Agent) queueDirected(ctx context.Context, c probe.Candidate, to string)
 // alignRecord drops a queued move that the policy no longer wants.
 // consider calls this only when it is not queueing a copy, including when
 // fullness or a missing hot pool blocks a promotion.
-func (a *Agent) alignRecord(ctx context.Context, dev, ino uint64, wantCold, onCold bool) {
-	key := record.FileKey(dev, ino)
+func (a *Agent) alignRecord(ctx context.Context, vol int, ino uint64, wantCold, onCold bool) {
+	key := record.FileKey(vol, ino)
 	raw, rev, err := a.store.Get(ctx, key)
 	if err != nil {
 		return
@@ -1112,24 +1207,27 @@ func (a *Agent) takePending(n int) []string {
 	return out
 }
 
+// onOpenQuery answers "<vol> <ino>". An unknown volume counts as open.
 func (a *Agent) onOpenQuery(msg *nats.Msg) {
-	var dev, ino uint64
-	if _, err := fmt.Sscanf(string(msg.Data), "%d %d", &dev, &ino); err != nil {
+	var vol int
+	var ino uint64
+	if _, err := fmt.Sscanf(string(msg.Data), "%d %d", &vol, &ino); err != nil {
 		_ = msg.Respond([]byte("1"))
 		return
 	}
-	if a.probe != nil && a.probe.IsOpen(dev, ino) {
+	dev := a.localDev(vol, 0)
+	if dev == 0 || (a.probe != nil && a.probe.IsOpen(dev, ino)) {
 		_ = msg.Respond([]byte("1"))
 		return
 	}
 	_ = msg.Respond([]byte("0"))
 }
 
-func (a *Agent) peersBusy(ctx context.Context, dev, ino uint64) bool {
+func (a *Agent) peersBusy(ctx context.Context, vol int, ino uint64) bool {
 	if a.nc == nil {
 		return false
 	}
-	payload := fmt.Sprintf("%d %d", dev, ino)
+	payload := fmt.Sprintf("%d %d", vol, ino)
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
@@ -1144,7 +1242,7 @@ func (a *Agent) peersBusy(ctx context.Context, dev, ino uint64) bool {
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 			defer cancel()
-			msg, err := a.nc.RequestWithContext(cctx, "cephfs.tiering.open."+id, []byte(payload))
+			msg, err := a.nc.RequestWithContext(cctx, openSubject+id, []byte(payload))
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil || len(msg.Data) == 0 || msg.Data[0] != '0' {
@@ -1202,12 +1300,69 @@ func newFence() string {
 	return hex.EncodeToString(b[:])
 }
 
+// place maps path onto its CephFS mount. A miss re-reads the mount table
+// once, in case a bind mount was added since the last sweep.
 func (a *Agent) place(path string) (string, error) {
-	return volume.Place(path, a.cfg.CephMounts(), a.table)
+	a.mu.Lock()
+	table := a.table
+	a.mu.Unlock()
+	placed, err := volume.Place(path, a.cfg.CephMounts(), table)
+	if err == nil || len(a.cfg.Mounts) == 0 {
+		return placed, err
+	}
+	if rerr := a.reloadTable(); rerr != nil {
+		return "", err
+	}
+	a.mu.Lock()
+	table = a.table
+	a.mu.Unlock()
+	return volume.Place(path, a.cfg.CephMounts(), table)
+}
+
+func (a *Agent) reloadTable() error {
+	table, err := volume.Load()
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.table = table
+	a.devs = nil
+	a.mu.Unlock()
+	return nil
 }
 
 func (a *Agent) volumeOf(path string) (string, bool) {
 	return volume.Containing(a.cfg.CephMounts(), path)
+}
+
+func (a *Agent) volIndex(path string) (int, bool) {
+	return volume.Index(a.cfg.CephMounts(), path)
+}
+
+// localDev is this gateway's device number for the volume at index vol.
+// fallback is used when the mount cannot be stat'ed.
+func (a *Agent) localDev(vol int, fallback uint64) uint64 {
+	a.mu.Lock()
+	dev, ok := a.devs[vol]
+	a.mu.Unlock()
+	if ok {
+		return dev
+	}
+	mounts := a.cfg.CephMounts()
+	if vol < 0 || vol >= len(mounts) {
+		return fallback
+	}
+	info, err := a.fs.Stat(mounts[vol])
+	if err != nil {
+		return fallback
+	}
+	a.mu.Lock()
+	if a.devs == nil {
+		a.devs = map[int]uint64{}
+	}
+	a.devs[vol] = info.Dev
+	a.mu.Unlock()
+	return info.Dev
 }
 
 // onVolume rewrites a bind-mount path onto its CephFS mount and rejects the

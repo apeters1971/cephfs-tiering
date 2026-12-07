@@ -3,9 +3,9 @@
 //
 // Advisory locks are not enough. knfsd does not take flock for an ordinary
 // NFS WRITE, and a lock taken on one gateway does not stop a writer on
-// another. The immutable flag does stop writers on every CephFS client, but
-// it also forbids the rename that finishes the swap, so it cannot be held
-// across that rename.
+// another. CephFS does not implement the immutable inode flag either, so
+// the write barrier is the open check: every live gateway's probe is asked
+// whether the inode is open, before the copy and again before the rename.
 //
 // The sequence is:
 //
@@ -14,12 +14,12 @@
 //  2. Copy into a temp file whose layout pool is the cold pool.
 //  3. Hardlink the original aside. That link keeps the inode alive across the
 //     rename, which is what makes a rollback possible.
-//  4. Set the immutable flag and wait until size and mtime are stable, so
-//     in-flight writes flush and then fail. Recopy under that freeze if the
-//     file moved.
-//  5. Drop the flag and rename the temp onto the path. Readers see either the
-//     old inode or the complete cold file.
-//  6. If the hardlink's size or mtime no longer matches the frozen snapshot,
+//  4. Set the immutable flag where the filesystem has one, and wait until
+//     size and mtime are stable. Recopy if the file moved.
+//  5. Give the copy the original's owner, mode, ACL, user xattrs, and times.
+//  6. Check again that no gateway has the file open, then rename the temp
+//     onto the path. Readers see either the old inode or the complete copy.
+//  7. If the hardlink's size or mtime no longer matches the stable snapshot,
 //     a write landed in the gap: rename the hardlink back and retry.
 //
 // A client that still has the pre-rename filehandle cached gets ESTALE and
@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"cephfs-tiering/internal/fsys"
@@ -188,8 +189,12 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 	if err := d.FS.Link(src, hold); err != nil {
 		return rec, 0, fmt.Errorf("hardlink: %w", err)
 	}
+	flagged := true
 	if err := d.FS.SetImmutable(src, true); err != nil {
-		return rec, 0, fmt.Errorf("immutable: %w", err)
+		if !errors.Is(err, fsys.ErrUnsupported) {
+			return rec, 0, fmt.Errorf("immutable: %w", err)
+		}
+		flagged = false
 	}
 	frozen, err := waitStable(ctx, d, src)
 	if err != nil {
@@ -207,6 +212,9 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 			return rec, 0, ErrUnstable
 		}
 	}
+	if err := copyMeta(d.FS, src, temp, frozen, before.AccessTime); err != nil {
+		return rec, 0, fmt.Errorf("copy metadata: %w", err)
+	}
 
 	own := rec.Fence
 	rec.State = record.StateMigrating
@@ -219,15 +227,10 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 	if d.busy(ctx, frozen.Dev, frozen.Inode) {
 		return rec, 0, ErrOpen
 	}
-	if err := d.FS.SetImmutable(src, false); err != nil {
-		return rec, 0, err
-	}
-	cleared, err := d.FS.Stat(src)
-	if err != nil {
-		return rec, 0, err
-	}
-	if !sameFile(cleared, frozen) {
-		return rec, 0, ErrUnstable
+	if flagged {
+		if err := d.FS.SetImmutable(src, false); err != nil {
+			return rec, 0, err
+		}
 	}
 	cur, _, err := d.load(ctx)
 	if err != nil {
@@ -235,6 +238,16 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 	}
 	if cur.Fence != own || cur.Owner != d.NodeID || cur.LeaseUntil < d.now().UnixNano() {
 		return rec, 0, ErrLostFence
+	}
+	if !flagged && d.busy(ctx, frozen.Dev, frozen.Inode) {
+		return rec, 0, ErrOpen
+	}
+	cleared, err := d.FS.Stat(src)
+	if err != nil {
+		return rec, 0, err
+	}
+	if !sameFile(cleared, frozen) {
+		return rec, 0, ErrUnstable
 	}
 	if err := d.FS.Rename(temp, src); err != nil {
 		return rec, 0, err
@@ -475,6 +488,39 @@ func (d Deps) saveAs(ctx context.Context, own string, rec record.File) (record.F
 		return rec, 0, ErrLostFence
 	}
 	return rec, 0, last
+}
+
+const posixACL = "system.posix_acl_access"
+
+// copyMeta gives dst the owner, mode, POSIX ACL, user xattrs, and times of
+// src. The ceph.* layout of dst is left as the copy set it.
+func copyMeta(fs fsys.Ops, src, dst string, info fsys.Info, atime time.Time) error {
+	names, err := fs.ListXattr(src)
+	if err != nil {
+		return err
+	}
+	if err := fs.Chown(dst, info.Uid, info.Gid); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if !strings.HasPrefix(name, "user.") && name != posixACL {
+			continue
+		}
+		val, err := fs.XattrBytes(src, name)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", name, err)
+		}
+		if err := fs.SetXattrBytes(dst, name, val); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
+	}
+	if err := fs.Chmod(dst, info.Mode); err != nil {
+		return err
+	}
+	if atime.IsZero() {
+		atime = info.AccessTime
+	}
+	return fs.Chtimes(dst, atime, info.ModTime)
 }
 
 func sameFile(a, b fsys.Info) bool {
