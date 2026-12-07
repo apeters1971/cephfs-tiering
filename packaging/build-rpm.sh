@@ -22,7 +22,9 @@ if [[ ! -e /sys/kernel/btf/vmlinux ]]; then
 	exit 1
 fi
 
-sha=$(git rev-parse --short=12 HEAD)
+# The checkout is owned by the Actions runner, while this container runs as
+# root. Git refuses that directory unless it is named safe for this command.
+sha=$(git -c "safe.directory=$root" rev-parse --short=12 HEAD)
 if [[ -n "${VERSION:-}" ]]; then
 	ver=${VERSION#v}
 	rel=1
