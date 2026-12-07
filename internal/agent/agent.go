@@ -23,9 +23,11 @@ import (
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/migrate"
+	"cephfs-tiering/internal/policy"
 	"cephfs-tiering/internal/probe"
 	"cephfs-tiering/internal/rate"
 	"cephfs-tiering/internal/record"
+	"cephfs-tiering/internal/scan"
 	"cephfs-tiering/internal/store"
 )
 
@@ -55,6 +57,9 @@ type Agent struct {
 	wg      sync.WaitGroup
 	lastBps int64
 	lastFps int64
+
+	usageAt time.Time
+	full    bool
 }
 
 func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats.Conn, log *slog.Logger) *Agent {
@@ -91,6 +96,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		go func() {
 			defer a.wg.Done()
 			a.consume(ctx)
+		}()
+	}
+	if a.cfg.Policy.Offline.Enabled {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.offlineLoop(ctx)
 		}()
 	}
 	a.wg.Add(1)
@@ -134,9 +146,14 @@ func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
 	if !under(a.cfg.Mount, c.Path) || under(filepath.Join(a.cfg.Mount, ".tiering"), c.Path) {
 		return
 	}
-	if a.cfg.MinSize > 0 && c.Size < a.cfg.MinSize {
+	set := a.cfg.RealtimeSet(a.diskFull(ctx))
+	if !set.Match(policy.Meta{Name: filepath.Base(c.Path), Size: c.Size}, time.Now()) {
 		return
 	}
+	a.queue(ctx, c)
+}
+
+func (a *Agent) queue(ctx context.Context, c probe.Candidate) {
 	key := record.FileKey(c.Dev, c.Inode)
 	now := time.Now().UnixNano()
 	rec := record.File{
@@ -375,6 +392,90 @@ func (a *Agent) sweep(ctx context.Context) {
 			a.enqueue(kv.Key)
 		}
 	}
+}
+
+func (a *Agent) diskFull(ctx context.Context) bool {
+	if a.cfg.Policy.Fullness.Percent <= 0 {
+		return false
+	}
+	a.mu.Lock()
+	if !a.usageAt.IsZero() && time.Since(a.usageAt) < 5*time.Second {
+		full := a.full
+		a.mu.Unlock()
+		return full
+	}
+	a.mu.Unlock()
+	usage, err := a.fs.Usage(a.cfg.Mount)
+	full := err == nil && policy.Full(usage.Total, usage.Avail, a.cfg.Policy.Fullness.Percent)
+	a.mu.Lock()
+	a.usageAt = time.Now()
+	a.full = full
+	a.mu.Unlock()
+	if err != nil && ctx.Err() == nil {
+		a.log.Warn("statfs", "err", err)
+	}
+	return full
+}
+
+func (a *Agent) offlineLoop(ctx context.Context) {
+	interval := a.cfg.Policy.Offline.Interval.D()
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	// Membership has to exist before a gateway can decide it leads the scan.
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			a.runScan(ctx)
+		case <-tick.C:
+			a.runScan(ctx)
+		}
+	}
+}
+
+func (a *Agent) runScan(ctx context.Context) {
+	a.refreshRate(ctx)
+	if !a.scanLeader() {
+		return
+	}
+	full := a.diskFull(ctx)
+	set := a.cfg.OfflineSet(full)
+	now := time.Now()
+	tiering := filepath.Join(a.cfg.Mount, ".tiering")
+	queued := 0
+	err := scan.Walk(ctx, a.fs, a.store, a.cfg.Mount, set.Stamp(full),
+		func(path string) bool { return under(tiering, path) },
+		func(path string, info fsys.Info) bool {
+			return set.Match(policy.Meta{
+				Name: filepath.Base(path), Size: info.Size,
+				Access: info.AccessTime, Modify: info.ModTime,
+			}, now)
+		},
+		func(path string, info fsys.Info) {
+			queued++
+			a.queue(ctx, probe.Candidate{Path: path, Dev: info.Dev, Inode: info.Inode, Size: info.Size})
+		},
+	)
+	if err != nil && ctx.Err() == nil {
+		a.log.Warn("offline scan", "queued", queued, "full", full, "err", err)
+		return
+	}
+	a.log.Info("offline scan", "queued", queued, "full", full)
+}
+
+func (a *Agent) scanLeader() bool {
+	ids := a.liveIDs()
+	if len(ids) == 0 {
+		return false
+	}
+	sort.Strings(ids)
+	return ids[0] == a.id
 }
 
 func (a *Agent) heartbeats(ctx context.Context) {

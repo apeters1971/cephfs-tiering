@@ -2,8 +2,11 @@
 package record
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 )
 
 type State string
@@ -48,6 +51,14 @@ func FileKey(dev, ino uint64) string {
 
 func GatewayKey(id string) string {
 	return "gw." + id
+}
+
+// ScanKey is the cursor for one directory's CephFS rctime.
+// The path itself is not a legal KV key, so the name is a hash of the
+// cleaned path and the path is stored in the value.
+func ScanKey(path string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(path)))
+	return "scan." + hex.EncodeToString(sum[:])
 }
 
 func (f File) Marshal() ([]byte, error) {

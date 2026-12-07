@@ -13,7 +13,9 @@ cmd/cephfs-tiering          run, status, enqueue
 internal/probe              eBPF and fanotify open/close probes
 internal/cluster            embedded NATS JetStream
 internal/store              KV interface, memory store, NATS store
-internal/agent              claim loop, heartbeats, rate share
+internal/agent              claim loop, heartbeats, rate share, offline scan
+internal/policy             extension, size, age, and fullness rules
+internal/scan               CephFS rctime tree walk
 internal/migrate            copy, freeze, rename, rollback, crash recovery
 internal/rate               cluster budget split and token bucket
 internal/record             file and gateway documents
@@ -25,7 +27,7 @@ deploy/cephfs-tiering.service
 
 1. A client creates a file through NFS. knfsd calls `vfs_open` and later `filp_close` on the gateway that served the RPC.
 2. The probe counts opens for regular files on the CephFS superblock (`0x00c36400`). When the last close happens for a file this process saw created, it emits the path, device, and inode.
-3. The agent writes a `hot` record into the JetStream KV, unless the file is under `<mount>/.tiering` or smaller than `min_size`.
+3. The agent writes a `hot` record into the JetStream KV when the realtime policy matches. The file has to sit on the mount, outside `<mount>/.tiering`, and be at least `min_size`. A file at least `policy.realtime.min_bytes` is queued on close. An extension on the hot list stays where it is.
 4. After `min_idle` (default 30s) the preferred gateway claims the record, copies it onto the cold pool, and renames the copy into place.
 5. The record becomes `cold`. The path is unchanged. The inode number changes, because the rename replaces the directory entry.
 
@@ -43,12 +45,27 @@ Fanotify marks the mount with `FAN_OPEN|FAN_CLOSE` and keeps the same open accou
 
 Before a copy, and again after the freeze, the agent asks whether the inode is still open. It checks the local probe and sends `cephfs.tiering.open.<id>` to every other live gateway (300 ms). A timeout, a parse error, or any answer other than `0` is treated as open, and the migration waits.
 
+## Policies
+
+`min_size` is the floor for every path. Anything smaller stays hot.
+
+`policy.hot_extensions` never migrates, on the close path or the scanner. Names are matched by suffix, without regard to case, so `.tar.gz` matches `dump.TAR.GZ`. `policy.cold_extensions` is an allow-list when it is non-empty. An empty list allows every extension that is not hot.
+
+`policy.realtime.min_bytes` is the close-path cutoff. A file at least that big is queued when the probe sees it close. Zero means the close path uses `min_size` and nothing higher. Files under the cutoff wait for the offline walk.
+
+`policy.fullness` is the ENOSPC guard. When the mount is at least `percent` full, both the close path and the scanner queue files of at least `min_bytes`, and the scanner stops requiring an old atime or mtime. `percent: 0` turns the guard off. The agent samples `statfs` at most every 5 seconds. A failed sample does not trigger the guard.
+
+`policy.offline.enabled` turns on a walk of the whole mount. The lexicographically first gateway that is currently heartbeating runs it, starting about 20 seconds after process start and then every `interval` (default 24h when enabled and the interval is omitted). The walk reads `ceph.dir.rctime` on each directory. That xattr is the newest change time anywhere under the directory, as `seconds.nanoseconds`. After a directory is listed, the value is stored in the KV under `scan.<sha256 of the path>` together with a stamp of the rules that were applied. The next pass skips a directory whose rctime and stamp are unchanged, which also skips everything beneath it. A directory whose rctime moves during the listing is left unrecorded, so the following pass visits it again. A policy edit changes the stamp, so the next pass walks from scratch. If the xattr is missing, that directory is listed every pass.
+
+The walk has its own size and extension fields. `policy.offline.hot_extensions` is added to the shared hot list. A non-empty `policy.offline.cold_extensions` replaces the shared allow-list for the walk. `access_age` and `modify_age` are independent: a file is queued when it has not been accessed for that long, or when it has not been modified for that long. Zero disables that clock. With both zero, the name and the size are enough. A zero atime or mtime is treated as unknown and does not count as old. Durations use Go units, so 30 days is `720h`.
+
 ## Shared store
 
 Each process embeds a NATS server and a JetStream KV bucket named `tiering`.
 
 - `file.<dev>.<ino>` is one file. Values are JSON (`internal/record`).
 - `gw.<id>` is that gateway's heartbeat, rewritten every 2 seconds.
+- `scan.<sha256>` is one directory's `ceph.dir.rctime` and the policy stamp from the offline walk.
 
 Updates that must not race use compare-and-swap on the JetStream revision. Heartbeats are unconditional puts.
 

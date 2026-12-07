@@ -30,7 +30,33 @@ probe_object: /usr/libexec/cephfs-tiering/probe.bpf.o
 # false: only files this process saw created. true: also rewrites.
 include_rewrites: false
 
+# Floor for every path. A file smaller than this stays hot.
 min_size: 1048576
+
+# hot_extensions never migrate. An empty cold_extensions list allows every
+# other extension. The realtime cutoff queues a file as soon as it closes.
+# Fullness lowers that cutoff while the mount is at least percent full.
+# The offline walk is optional. It stores each directory's ceph.dir.rctime
+# and skips a subtree that has not changed. access_age and modify_age are
+# independent: either clock being old enough qualifies the file. Zero
+# disables that clock. Durations use Go's units (720h is 30 days).
+policy:
+  hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
+  cold_extensions: []
+  realtime:
+    min_bytes: 104857600
+  fullness:
+    percent: 90
+    min_bytes: 1048576
+  offline:
+    enabled: false
+    interval: 24h
+    min_bytes: 1048576
+    access_age: 720h
+    modify_age: 2160h
+    hot_extensions: []
+    cold_extensions: []
+
 min_idle: 30s
 stable_window: 2s
 lock_ttl: 30s

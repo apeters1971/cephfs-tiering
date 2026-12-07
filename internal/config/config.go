@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"cephfs-tiering/internal/policy"
 )
 
 type Duration time.Duration
@@ -49,6 +51,46 @@ type NATSConfig struct {
 	Peers            []string `yaml:"peers"`
 }
 
+// PolicyConfig selects files for the close path, the fullness trigger, and
+// the offline walk. Hot extensions never migrate. An empty cold list allows
+// every other extension.
+type PolicyConfig struct {
+	HotExtensions  []string       `yaml:"hot_extensions"`
+	ColdExtensions []string       `yaml:"cold_extensions"`
+	Realtime       RealtimePolicy `yaml:"realtime"`
+	Fullness       FullnessPolicy `yaml:"fullness"`
+	Offline        OfflinePolicy  `yaml:"offline"`
+}
+
+// RealtimePolicy is the close-path size cutoff. Files at least MinBytes are
+// queued when the probe sees them close. Zero uses min_size.
+type RealtimePolicy struct {
+	MinBytes int64 `yaml:"min_bytes"`
+}
+
+// FullnessPolicy lowers the size cutoff while the mount is at least Percent
+// full, so large files move before the volume returns ENOSPC. Percent 0
+// disables the trigger.
+type FullnessPolicy struct {
+	Percent  float64 `yaml:"percent"`
+	MinBytes int64   `yaml:"min_bytes"`
+}
+
+// OfflinePolicy is the optional tree walk. AccessAge and ModifyAge are
+// independent: a file qualifies when it is old enough on either enabled
+// clock. Zero disables that clock. With both zero, name and size are enough.
+// Extensions set here are added to the shared hot list. A non-empty cold
+// list replaces the shared allow-list for the walk only.
+type OfflinePolicy struct {
+	Enabled        bool     `yaml:"enabled"`
+	Interval       Duration `yaml:"interval"`
+	MinBytes       int64    `yaml:"min_bytes"`
+	AccessAge      Duration `yaml:"access_age"`
+	ModifyAge      Duration `yaml:"modify_age"`
+	HotExtensions  []string `yaml:"hot_extensions"`
+	ColdExtensions []string `yaml:"cold_extensions"`
+}
+
 // Config is one gateway's settings. A zero byte or file rate means unlimited.
 // include_rewrites defaults to false, so only files seen being created are queued.
 type Config struct {
@@ -68,6 +110,7 @@ type Config struct {
 	MaxAttempts     int           `yaml:"max_attempts"`
 	Gateway         GatewayConfig `yaml:"gateway"`
 	Global          GlobalConfig  `yaml:"global"`
+	Policy          PolicyConfig  `yaml:"policy"`
 	NATS            NATSConfig    `yaml:"nats"`
 }
 
@@ -127,6 +170,58 @@ func (c *Config) ApplyDefaults() {
 	if c.NATS.StoreDir == "" {
 		c.NATS.StoreDir = "/var/lib/cephfs-tiering/jetstream"
 	}
+	if c.Policy.Offline.Enabled && c.Policy.Offline.Interval == 0 {
+		c.Policy.Offline.Interval = Duration(24 * time.Hour)
+	}
+}
+
+// RealtimeSet is the close-path rule. While the mount is over the fullness
+// threshold the size cutoff drops to the fullness floor.
+func (c Config) RealtimeSet(full bool) policy.Set {
+	min := floorBytes(c.MinSize, c.Policy.Realtime.MinBytes)
+	if full {
+		urgent := floorBytes(c.MinSize, c.Policy.Fullness.MinBytes)
+		if urgent < min {
+			min = urgent
+		}
+	}
+	return policy.Set{
+		Hot: c.Policy.HotExtensions, Cold: c.Policy.ColdExtensions, MinBytes: min,
+	}
+}
+
+// OfflineSet is the tree-walk rule. While the mount is over the fullness
+// threshold, age is ignored and the size cutoff drops to the fullness floor.
+func (c Config) OfflineSet(full bool) policy.Set {
+	hot := append([]string{}, c.Policy.HotExtensions...)
+	hot = append(hot, c.Policy.Offline.HotExtensions...)
+	cold := c.Policy.ColdExtensions
+	if len(c.Policy.Offline.ColdExtensions) > 0 {
+		cold = c.Policy.Offline.ColdExtensions
+	}
+	min := floorBytes(c.MinSize, c.Policy.Offline.MinBytes)
+	access := c.Policy.Offline.AccessAge.D()
+	modify := c.Policy.Offline.ModifyAge.D()
+	if full {
+		urgent := floorBytes(c.MinSize, c.Policy.Fullness.MinBytes)
+		if urgent < min {
+			min = urgent
+		}
+		access, modify = 0, 0
+	}
+	return policy.Set{
+		Hot: hot, Cold: cold, MinBytes: min, AccessAge: access, ModifyAge: modify,
+	}
+}
+
+func floorBytes(floor, configured int64) int64 {
+	if configured <= 0 {
+		return floor
+	}
+	if floor > 0 && configured < floor {
+		return floor
+	}
+	return configured
 }
 
 var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -154,6 +249,15 @@ func (c Config) Validate() error {
 	}
 	if c.Gateway.MaxTasks < 1 {
 		return fmt.Errorf("gateway.max_tasks must be at least 1")
+	}
+	if c.MinSize < 0 || c.Policy.Realtime.MinBytes < 0 || c.Policy.Fullness.MinBytes < 0 || c.Policy.Offline.MinBytes < 0 {
+		return fmt.Errorf("byte thresholds must be >= 0")
+	}
+	if p := c.Policy.Fullness.Percent; p < 0 || p > 100 {
+		return fmt.Errorf("policy.fullness.percent must be between 0 and 100")
+	}
+	if c.Policy.Offline.Interval < 0 || c.Policy.Offline.AccessAge < 0 || c.Policy.Offline.ModifyAge < 0 {
+		return fmt.Errorf("policy durations must be >= 0")
 	}
 	return nil
 }

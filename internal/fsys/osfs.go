@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,11 +25,12 @@ func (OS) Stat(path string) (Info, error) {
 		return Info{}, err
 	}
 	return Info{
-		Size:    fi.Size(),
-		ModTime: fi.ModTime(),
-		Inode:   uint64(st.Ino),
-		Dev:     uint64(st.Dev),
-		Mode:    fi.Mode(),
+		Size:       fi.Size(),
+		ModTime:    fi.ModTime(),
+		AccessTime: accessTime(st),
+		Inode:      uint64(st.Ino),
+		Dev:        uint64(st.Dev),
+		Mode:       fi.Mode(),
 	}, nil
 }
 
@@ -111,6 +114,36 @@ func (OS) EnsureCold(tempDir, holdDir, pool string) error {
 		return errors.New("cold pool is required")
 	}
 	return setDirLayout(tempDir, pool)
+}
+
+func (OS) Xattr(path, name string) (string, error) {
+	buf := make([]byte, 256)
+	n, err := unix.Getxattr(path, name, buf)
+	if err == unix.ERANGE {
+		n, err = unix.Getxattr(path, name, nil)
+		if err != nil {
+			return "", err
+		}
+		buf = make([]byte, n)
+		n, err = unix.Getxattr(path, name, buf)
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(buf[:n]), "\x00"), nil
+}
+
+func accessTime(st unix.Stat_t) time.Time {
+	return time.Unix(st.Atim.Sec, st.Atim.Nsec)
+}
+
+func (OS) Usage(path string) (Usage, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return Usage{}, err
+	}
+	bsize := uint64(st.Bsize)
+	return Usage{Total: uint64(st.Blocks) * bsize, Avail: uint64(st.Bavail) * bsize}, nil
 }
 
 func (OS) ListDir(path string) ([]string, error) {

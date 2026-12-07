@@ -66,3 +66,34 @@ func TestAgentMigratesQueuedFile(t *testing.T) {
 		t.Fatalf("state %s err %s", got.State, got.LastError)
 	}
 }
+
+func TestObserveAppliesRealtimePolicy(t *testing.T) {
+	fs := fsys.NewMem()
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Policy: config.PolicyConfig{
+			HotExtensions: []string{".tmp"},
+			Realtime:      config.RealtimePolicy{MinBytes: 100},
+			Fullness:      config.FullnessPolicy{Percent: 90, MinBytes: 10},
+		},
+	}
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/small.dat", Dev: 1, Inode: 1, Size: 50})
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/big.tmp", Dev: 1, Inode: 2, Size: 500})
+	if n := len(ag.takePending(10)); n != 0 {
+		t.Fatalf("queued %d files before the cutoff", n)
+	}
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/big.dat", Dev: 1, Inode: 3, Size: 100})
+	if keys := ag.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(1, 3) {
+		t.Fatalf("realtime keys %#v", keys)
+	}
+
+	fs.SetUsage(1000, 50)
+	full := New(cfg, memstore.New(), fs, nil, nil, nil)
+	full.observe(context.Background(), probe.Candidate{Path: "/mnt/tight.dat", Dev: 1, Inode: 4, Size: 10})
+	if keys := full.takePending(10); len(keys) != 1 || keys[0] != record.FileKey(1, 4) {
+		t.Fatalf("fullness keys %#v", keys)
+	}
+}

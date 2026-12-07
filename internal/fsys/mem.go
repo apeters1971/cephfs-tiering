@@ -20,6 +20,8 @@ type inode struct {
 	mode      os.FileMode
 	locked    bool
 	dir       bool
+	atime     time.Time
+	xattr     map[string]string
 }
 
 // Mem is an in-memory filesystem with rename, hardlink, and immutable.
@@ -31,6 +33,8 @@ type Mem struct {
 	trigger  int
 	onStat   func(path string)
 	statNest int
+	total    uint64
+	avail    uint64
 }
 
 func NewMem() *Mem {
@@ -46,6 +50,7 @@ func (m *Mem) Seed(path string, dev, ino uint64, data []byte) {
 		dev:   dev,
 		data:  append([]byte(nil), data...),
 		mtime: time.Unix(1_000, 0),
+		atime: time.Unix(1_000, 0),
 		nlink: 1,
 		mode:  0o644,
 	}
@@ -114,7 +119,10 @@ func (m *Mem) Stat(path string) (Info, error) {
 		m.mu.Unlock()
 		return Info{}, os.ErrNotExist
 	}
-	info := Info{Size: int64(len(ino.data)), ModTime: ino.mtime, Inode: ino.id, Dev: ino.dev, Mode: ino.mode}
+	info := Info{
+		Size: int64(len(ino.data)), ModTime: ino.mtime, AccessTime: ino.atime,
+		Inode: ino.id, Dev: ino.dev, Mode: ino.mode,
+	}
 	if ino.dir {
 		info.Mode |= os.ModeDir
 	}
@@ -283,9 +291,76 @@ func (m *Mem) SameVolume(path, dir string) (bool, error) {
 	return a.Dev == b.Dev, nil
 }
 
+// Mkdir creates a directory node so a scan can walk parent paths.
+func (m *Mem) Mkdir(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.nodes[path]; ok {
+		return
+	}
+	m.nodes[path] = m.dir("")
+}
+
+// SetTimes overrides atime and mtime for policy tests.
+func (m *Mem) SetTimes(path string, atime, mtime time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return
+	}
+	ino.atime = atime
+	ino.mtime = mtime
+}
+
+// SetXattr stores an extended attribute on an existing node.
+func (m *Mem) SetXattr(path, name, val string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return
+	}
+	if ino.xattr == nil {
+		ino.xattr = make(map[string]string)
+	}
+	ino.xattr[name] = val
+}
+
+// SetUsage fixes the numbers returned by Usage.
+func (m *Mem) SetUsage(total, avail uint64) {
+	m.mu.Lock()
+	m.total, m.avail = total, avail
+	m.mu.Unlock()
+}
+
+func (m *Mem) Xattr(path, name string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil {
+		return "", os.ErrNotExist
+	}
+	val, ok := ino.xattr[name]
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	return val, nil
+}
+
+func (m *Mem) Usage(string) (Usage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return Usage{Total: m.total, Avail: m.avail}, nil
+}
+
 func (m *Mem) ListDir(path string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	ino := m.nodes[path]
+	if ino == nil || !ino.dir {
+		return nil, os.ErrNotExist
+	}
 	prefix := path + "/"
 	var names []string
 	for p := range m.nodes {

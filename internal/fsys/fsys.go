@@ -17,12 +17,20 @@ var (
 )
 
 // Info is the subset of stat the migrator compares across the swap.
+// AccessTime is the file's atime. A zero AccessTime means the clock is unknown.
 type Info struct {
-	Size    int64
-	ModTime time.Time
-	Inode   uint64
-	Dev     uint64
-	Mode    os.FileMode
+	Size       int64
+	ModTime    time.Time
+	AccessTime time.Time
+	Inode      uint64
+	Dev        uint64
+	Mode       os.FileMode
+}
+
+// Usage is the capacity of the filesystem that holds path.
+type Usage struct {
+	Total uint64
+	Avail uint64
 }
 
 // File is a temp file on the cold tier.
@@ -48,4 +56,9 @@ type Ops interface {
 	SameVolume(path, dir string) (bool, error)
 	EnsureCold(tempDir, holdDir, pool string) error
 	ListDir(path string) ([]string, error)
+	// Xattr reads one extended attribute. CephFS directories expose
+	// ceph.dir.rctime here.
+	Xattr(path, name string) (string, error)
+	// Usage reports capacity for the filesystem that holds path.
+	Usage(path string) (Usage, error)
 }

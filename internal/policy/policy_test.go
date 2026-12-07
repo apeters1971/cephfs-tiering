@@ -1,0 +1,78 @@
+package policy
+
+import (
+	"testing"
+	"time"
+)
+
+func TestMatchExtensionsAndSize(t *testing.T) {
+	s := Set{Hot: []string{".tmp", "SWP"}, Cold: []string{".dat", ".tar.gz"}, MinBytes: 100}
+	now := time.Unix(1_000_000, 0)
+	if s.Match(Meta{Name: "a.TMP", Size: 1000}, now) {
+		t.Fatal("hot extension")
+	}
+	if s.Match(Meta{Name: "a.dat", Size: 99}, now) {
+		t.Fatal("under size")
+	}
+	if s.Match(Meta{Name: "a.txt", Size: 1000}, now) {
+		t.Fatal("not on the cold list")
+	}
+	if !s.Match(Meta{Name: "a.DAT", Size: 100}, now) {
+		t.Fatal("dat should match")
+	}
+	if !s.Match(Meta{Name: "a.tar.gz", Size: 100}, now) {
+		t.Fatal("compound suffix should match")
+	}
+	if s.Match(Meta{Name: "notes", Size: 100}, now) {
+		t.Fatal("no extension is not on the allow-list")
+	}
+}
+
+func TestMatchAgeIsOr(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	s := Set{MinBytes: 1, AccessAge: 10 * 24 * time.Hour, ModifyAge: 30 * 24 * time.Hour}
+	oldAccess := now.Add(-11 * 24 * time.Hour)
+	oldModify := now.Add(-31 * 24 * time.Hour)
+	fresh := now.Add(-time.Hour)
+	if !s.Match(Meta{Name: "a", Size: 1, Access: oldAccess, Modify: fresh}, now) {
+		t.Fatal("old atime should qualify")
+	}
+	if !s.Match(Meta{Name: "a", Size: 1, Access: fresh, Modify: oldModify}, now) {
+		t.Fatal("old mtime should qualify")
+	}
+	if s.Match(Meta{Name: "a", Size: 1, Access: fresh, Modify: fresh}, now) {
+		t.Fatal("recent file")
+	}
+	if s.Match(Meta{Name: "a", Size: 1, Modify: fresh}, now) {
+		t.Fatal("unknown atime does not make a recent file old")
+	}
+}
+
+func TestMatchWithoutAgeUsesNameAndSize(t *testing.T) {
+	s := Set{MinBytes: 10}
+	if !s.Match(Meta{Name: "a.bin", Size: 10}, time.Now()) {
+		t.Fatal("size and name are enough when no age is set")
+	}
+}
+
+func TestFullBoundary(t *testing.T) {
+	if !Full(1000, 100, 90) {
+		t.Fatal("90 percent is full")
+	}
+	if Full(1000, 101, 90) {
+		t.Fatal("89.9 percent is under the threshold")
+	}
+	if Full(1000, 0, 0) {
+		t.Fatal("percent 0 disables the trigger")
+	}
+	if Full(0, 0, 90) {
+		t.Fatal("unknown capacity")
+	}
+}
+
+func TestStampChangesWithFullness(t *testing.T) {
+	s := Set{MinBytes: 10, AccessAge: time.Hour}
+	if s.Stamp(false) == s.Stamp(true) {
+		t.Fatal("fullness must invalidate scan cursors")
+	}
+}
