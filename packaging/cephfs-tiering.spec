@@ -4,6 +4,9 @@
 %{!?pkgversion:%global pkgversion 0.1.0}
 %{!?pkgrelease:%global pkgrelease 1}
 %{!?_build_path:%global _build_path /usr/bin:/bin}
+# Go 1.25+ emits DWARF 5. debugedit on Rocky Linux 9 cannot read it, so the
+# generated debugsource file list is empty and the build fails.
+%global debug_package %{nil}
 
 Name:           cephfs-tiering
 Version:        %{pkgversion}
