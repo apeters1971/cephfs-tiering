@@ -203,11 +203,39 @@ func Load(path string) (Config, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.expandHostname(); err != nil {
+		return Config{}, err
+	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// lookupHostname is the machine name. Tests replace it.
+var lookupHostname = os.Hostname
+
+// expandHostname replaces ${hostname} with this machine's short name, the
+// part before the first dot. The same file can then name every gateway.
+func (c *Config) expandHostname() error {
+	if !strings.Contains(c.NodeID, "${hostname}") && !strings.Contains(c.NATS.ClusterAdvertise, "${hostname}") {
+		return nil
+	}
+	full, err := lookupHostname()
+	if err != nil {
+		return fmt.Errorf("hostname: %w", err)
+	}
+	short := full
+	if i := strings.IndexByte(full, '.'); i >= 0 {
+		short = full[:i]
+	}
+	if short == "" {
+		return fmt.Errorf("hostname %q has no short name", full)
+	}
+	c.NodeID = strings.ReplaceAll(c.NodeID, "${hostname}", short)
+	c.NATS.ClusterAdvertise = strings.ReplaceAll(c.NATS.ClusterAdvertise, "${hostname}", short)
+	return nil
 }
 
 func (c *Config) ApplyDefaults() {

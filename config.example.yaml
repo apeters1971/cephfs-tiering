@@ -1,8 +1,8 @@
 # One process per gateway that exports CephFS over knfsd.
 #
 # The RPM installs this file as /etc/cephfs-tiering/config.yaml.
-# This copy is for cern-nfs-stateless-01. The other seven gateways keep the
-# same file and change node_id and nats.cluster_advertise to themselves.
+# The same file runs on every gateway. ${hostname} is this machine's short
+# name, so cern-nfs-stateless-01.cern.ch becomes cern-nfs-stateless-01.
 #
 # Probe events land in a NATS JetStream KV. With 3 or more peers the bucket
 # is replicated 3 ways; fewer peers run a single replica.
@@ -17,7 +17,7 @@
 # non-zero value wins. A gateway that misses heartbeats (about 6s) drops out
 # and its share is given to the ones that remain.
 
-node_id: cern-nfs-stateless-01
+node_id: ${hostname}
 # The tree knfsd exports. hpack walks this path.
 mount: /cern/home
 # CephFS mount points behind the a-z bind mounts. Each gets .tiering/tmp and
@@ -133,7 +133,8 @@ nats:
   port: 4222
   cluster_name: cephfs-tiering
   # host:port the other gateways dial for THIS node's cluster route.
-  cluster_advertise: cern-nfs-stateless-01.cern.ch:6222
+  # ${hostname} is filled on each gateway, so this file is the same everywhere.
+  cluster_advertise: ${hostname}.cern.ch:6222
   store_dir: /var/lib/cephfs-tiering/jetstream
   # Every gateway, including this one, on the cluster (route) port.
   peers:

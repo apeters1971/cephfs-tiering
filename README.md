@@ -177,16 +177,16 @@ The byte limiter is a token bucket with one second of burst. The file limiter is
 
 One process handles one gateway. `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto the CephFS mount before the rename, because `rename` cannot cross mount points. Every file under those mounts is in scope, except `<mount>/.tiering`. A gateway that does not share this export is another process with its own `node_id` and NATS ports. List both in `nats.peers` if they should share one bucket. They then count as two gateways for the rate split.
 
-`temp_dir` and `hold_dir` apply only when `mounts` is omitted. They must be directories on `mount` and default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. With `mounts`, each CephFS gets `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`; a single temp directory cannot serve all five. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips that tree. The backup image directory gets the same marker at its top level. `node_id` matches `[A-Za-z0-9_-]+`. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
+`temp_dir` and `hold_dir` apply only when `mounts` is omitted. They must be directories on `mount` and default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. With `mounts`, each CephFS gets `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`; a single temp directory cannot serve all five. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips that tree. The backup image directory gets the same marker at its top level. `node_id` matches `[A-Za-z0-9_-]+`. `${hostname}` in `node_id` or `nats.cluster_advertise` is replaced with this machine's short name, the part before the first dot, so one file is used on every gateway. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
 
-This is a complete file for `cern-nfs-stateless-01`. The other seven gateways use the same file with their own `node_id` and `nats.cluster_advertise`. The same text is in `config.example.yaml`.
+This file is the same on every gateway. `${hostname}` becomes that machine's short name when the process starts. The same text is in `config.example.yaml`.
 
 ```yaml
 # One process per gateway.
 # The RPM installs this file as /etc/cephfs-tiering/config.yaml.
 # Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
 
-node_id: cern-nfs-stateless-01
+node_id: ${hostname}
 # The tree knfsd exports. hpack walks this path.
 mount: /cern/home
 # CephFS mount points behind the a-z bind mounts. Each gets .tiering/tmp and
@@ -313,7 +313,8 @@ nats:
   port: 4222
   cluster_name: cephfs-tiering
   # host:port the other gateways dial for THIS node's cluster route.
-  cluster_advertise: cern-nfs-stateless-01.cern.ch:6222
+  # ${hostname} is filled on each gateway, so this file is the same everywhere.
+  cluster_advertise: ${hostname}.cern.ch:6222
   store_dir: /var/lib/cephfs-tiering/jetstream
   # Every gateway, including this one, on the cluster (route) port.
   peers:
