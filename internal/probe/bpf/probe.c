@@ -83,6 +83,15 @@ struct {
 	__type(value, __u64);
 } target_dev SEC(".maps");
 
+// vol_devs lists every CephFS on this gateway. A bind mount of one of them
+// has the same superblock, so an open through a letter directory matches.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8);
+	__type(key, __u32);
+	__type(value, __u8);
+} vol_devs SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -115,10 +124,12 @@ static __always_inline int want_file(struct file *file, struct ikey *key, __u64 
 	if (magic != CEPH_SUPER_MAGIC)
 		return 0;
 	__u32 dev32 = BPF_CORE_READ(inode, i_sb, s_dev);
-	__u32 zk = 0;
-	__u64 *want = bpf_map_lookup_elem(&target_dev, &zk);
-	if (want && *want && *want != dev32)
-		return 0;
+	if (!bpf_map_lookup_elem(&vol_devs, &dev32)) {
+		__u32 zk = 0;
+		__u64 *want = bpf_map_lookup_elem(&target_dev, &zk);
+		if (!want || !*want || *want != dev32)
+			return 0;
+	}
 
 	key->dev = dev32;
 	key->ino = BPF_CORE_READ(inode, i_ino);

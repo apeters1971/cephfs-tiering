@@ -164,9 +164,14 @@ type OfflinePolicy struct {
 
 // Config is one gateway's settings. A zero byte or file rate means unlimited.
 // include_rewrites defaults to false, so only files seen being created are queued.
+// Mount is the exported tree. Mounts lists the CephFS mount points behind it
+// when letter directories of Mount are bind mounts. Rename cannot cross from
+// a bind mount onto another mount point, so each CephFS mount keeps its own
+// .tiering directory.
 type Config struct {
 	NodeID          string          `yaml:"node_id"`
 	Mount           string          `yaml:"mount"`
+	Mounts          []string        `yaml:"mounts"`
 	HotPool         string          `yaml:"hot_pool"`
 	ColdPool        string          `yaml:"cold_pool"`
 	TempDir         string          `yaml:"temp_dir"`
@@ -209,11 +214,19 @@ func (c *Config) ApplyDefaults() {
 	if c.Probe == "" {
 		c.Probe = "auto"
 	}
-	if c.TempDir == "" && c.Mount != "" {
-		c.TempDir = filepath.Join(c.Mount, ".tiering", "tmp")
+	if c.Mount != "" {
+		c.Mount = filepath.Clean(c.Mount)
 	}
-	if c.HoldDir == "" && c.Mount != "" {
-		c.HoldDir = filepath.Join(c.Mount, ".tiering", "hold")
+	for i, m := range c.Mounts {
+		c.Mounts[i] = filepath.Clean(m)
+	}
+	if len(c.Mounts) == 0 {
+		if c.TempDir == "" && c.Mount != "" {
+			c.TempDir = filepath.Join(c.Mount, ".tiering", "tmp")
+		}
+		if c.HoldDir == "" && c.Mount != "" {
+			c.HoldDir = filepath.Join(c.Mount, ".tiering", "hold")
+		}
 	}
 	if c.MinIdle == 0 {
 		c.MinIdle = Duration(30 * time.Second)
@@ -373,8 +386,24 @@ func (c Config) Validate() error {
 	if c.ColdPool == "" {
 		return fmt.Errorf("cold_pool is required")
 	}
-	if !under(c.Mount, c.TempDir) || !under(c.Mount, c.HoldDir) {
-		return fmt.Errorf("temp_dir and hold_dir must be on the mount")
+	if len(c.Mounts) == 0 {
+		if !under(c.Mount, c.TempDir) || !under(c.Mount, c.HoldDir) {
+			return fmt.Errorf("temp_dir and hold_dir must be on the mount")
+		}
+	} else {
+		if c.TempDir != "" || c.HoldDir != "" {
+			return fmt.Errorf("temp_dir and hold_dir follow each entry of mounts")
+		}
+		seen := map[string]bool{}
+		for _, m := range c.Mounts {
+			if !filepath.IsAbs(m) {
+				return fmt.Errorf("mounts entry %q must be an absolute path", m)
+			}
+			if seen[m] {
+				return fmt.Errorf("mounts entry %q is repeated", m)
+			}
+			seen[m] = true
+		}
 	}
 	switch c.Probe {
 	case "auto", "ebpf", "fanotify", "none":
@@ -427,7 +456,7 @@ func (c Config) Validate() error {
 		if c.Backup.MinSize < 0 {
 			return fmt.Errorf("backup.min_size must be >= 0")
 		}
-		if c.Backup.ArchiveDir == "" || under(c.Mount, c.Backup.ArchiveDir) {
+		if c.Backup.ArchiveDir == "" || !c.outsideVolumes(c.Backup.ArchiveDir) {
 			return fmt.Errorf("backup.archive_dir must be a local directory outside the mount")
 		}
 		if !strings.Contains(c.Backup.ZipPrefix, "://") {
@@ -446,6 +475,39 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// CephMounts is the list of CephFS mount points this process renames on.
+// Without mounts, that is the single export.
+func (c Config) CephMounts() []string {
+	if len(c.Mounts) > 0 {
+		return append([]string{}, c.Mounts...)
+	}
+	if c.Mount != "" {
+		return []string{c.Mount}
+	}
+	return nil
+}
+
+// Scratch is the temp and hold directories on vol. With one mount these are
+// temp_dir and hold_dir. With mounts, each CephFS gets <vol>/.tiering.
+func (c Config) Scratch(vol string) (temp, hold string) {
+	if len(c.Mounts) == 0 && c.TempDir != "" {
+		return c.TempDir, c.HoldDir
+	}
+	return filepath.Join(vol, ".tiering", "tmp"), filepath.Join(vol, ".tiering", "hold")
+}
+
+func (c Config) outsideVolumes(path string) bool {
+	if c.Mount != "" && under(c.Mount, path) {
+		return false
+	}
+	for _, m := range c.Mounts {
+		if under(m, path) {
+			return false
+		}
+	}
+	return true
 }
 
 // ClientURL is the local NATS client address used by status and enqueue.

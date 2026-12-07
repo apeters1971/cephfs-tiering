@@ -1,6 +1,6 @@
 # cephfs-tiering
 
-`cephfs-tiering` runs on the gateway nodes that export a CephFS filesystem over knfsd. It moves files between the hot pool and the cold pool. One process handles one mount. NFS client I/O shows up in that process because knfsd enters the local VFS. The online policy only demotes. The offline walk demotes too, and with `policy.offline.reconcile` it also promotes a file whose pool disagrees with that policy. An operator can move one file either way with `migrate`.
+`cephfs-tiering` runs on the gateway nodes that export CephFS over knfsd. It moves files between the hot pool and the cold pool. One process handles the CephFS mounts on that gateway. NFS client I/O shows up in that process because knfsd enters the local VFS. The online policy only demotes. The offline walk demotes too, and with `policy.offline.reconcile` it also promotes a file whose pool disagrees with that policy. An operator can move one file either way with `migrate`.
 
 Two paths select files for the disk pools. Both write the same record into a shared key-value store, and the same copier publishes the object with a rename that can be rolled back if a write lands in the gap. A third path copies a file to tape and seals the inode.
 
@@ -145,7 +145,7 @@ An advisory lock is the lease between migrators. It is not the write barrier. kn
 3. Hardlink the source to `<hold_dir>/<fence>.hold`. The extra link keeps the original inode alive across the rename, which is what makes a rollback possible. The link count is 2 until the hold is removed.
 4. Set the immutable flag and wait `stable_window` (default 2s), up to 3 times, until two stats agree on inode, size, and mtime. If the file changed during the first copy, recopy under the freeze. The lease record is then stored as `migrating` with the frozen size and mtime.
 5. Clear the flag. Stat again, and re-read the KV record. If the file moved, or the fence, owner, or lease was lost, stop before the rename.
-6. `rename` the temp file onto the path. Both names are on the same CephFS mount. Readers see either the old inode or the complete cold file.
+6. `rename` the temp file onto the path. Both names are on the same mount point. Readers see either the old inode or the complete cold file. Linux returns `EXDEV` across two mount points of the same CephFS, so a letter bind mount is rewritten onto the CephFS mount before this step.
 7. Stat the hold link. If size, mtime, or inode differ from the frozen snapshot, a write landed after the flag was cleared: `rename` the hold back over the path and retry. If that restore fails, the hold file is kept and the error is `ErrRollback`.
 8. On a match, store `cold` (owner cleared, fence still set), remove the hold, sync the parent directory, then clear the fence. If the fence-clear compare-and-swap fails, the file is already cold and the call still succeeds; a later sweep drops a leftover hold.
 
@@ -175,19 +175,29 @@ The byte limiter is a token bucket with one second of burst. The file limiter is
 
 ## Configuration
 
-One process handles one tree. `mount` is that tree's prefix: the probe marks it, the offline walk starts there, and the fullness check is `statfs` of that mount. Every file under the prefix is in scope, except `<mount>/.tiering`. A second CephFS mount is a second process with its own config, its own `node_id`, and its own NATS client and cluster ports. List both processes in `nats.peers` if they should share one bucket. They then count as two gateways for the rate split.
+One process handles one gateway. `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto the CephFS mount before the rename, because `rename` cannot cross mount points. Every file under those mounts is in scope, except `<mount>/.tiering`. A gateway that does not share this export is another process with its own `node_id` and NATS ports. List both in `nats.peers` if they should share one bucket. They then count as two gateways for the rate split.
 
-`temp_dir` and `hold_dir` must be directories on `mount`. They default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. The process creates `<mount>/.tiering` and puts an empty `.nobackup` file in it, so HPACK skips that tree. The backup image directory gets the same marker at its top level. `node_id` matches `[A-Za-z0-9_-]+`. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
+`temp_dir` and `hold_dir` apply only when `mounts` is omitted. They must be directories on `mount` and default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. With `mounts`, each CephFS gets `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`; a single temp directory cannot serve all five. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips that tree. The backup image directory gets the same marker at its top level. `node_id` matches `[A-Za-z0-9_-]+`. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
 
 This is a complete file for the first of three gateways. The same text is in `config.example.yaml`.
 
 ```yaml
-# One process per gateway, and one mount per process.
+# One process per gateway.
 # The RPM installs this file as /etc/cephfs-tiering/config.yaml.
 # Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
 
 node_id: gw-1
+# The tree knfsd exports. hpack walks this path.
 mount: /mnt/cephfs
+# Real CephFS mount points, when mount is a set of letter bind mounts onto
+# them. Each gets its own .tiering directory. Leave this out when mount is
+# the CephFS.
+# mounts:
+#   - /ceph/fs1
+#   - /ceph/fs2
+#   - /ceph/fs3
+#   - /ceph/fs4
+#   - /ceph/fs5
 # Used by `migrate -to hot`. The automatic policies do not read this.
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold

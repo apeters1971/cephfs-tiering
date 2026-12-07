@@ -31,6 +31,7 @@ import (
 	"cephfs-tiering/internal/record"
 	"cephfs-tiering/internal/scan"
 	"cephfs-tiering/internal/store"
+	"cephfs-tiering/internal/volume"
 )
 
 const (
@@ -65,8 +66,13 @@ type Agent struct {
 	lastBps       int64
 	lastFps       int64
 
-	usageAt time.Time
-	full    bool
+	table []volume.Entry
+	usage map[string]usageSample
+}
+
+type usageSample struct {
+	at   time.Time
+	full bool
 }
 
 func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats.Conn, log *slog.Logger) *Agent {
@@ -118,11 +124,19 @@ func (a *Agent) noteBackup(kind string, n int64) {
 
 // Run heartbeats, consumes probe candidates, and migrates until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
-	if err := a.fs.EnsureNoBackup(filepath.Join(a.cfg.Mount, ".tiering")); err != nil {
+	table, err := volume.Load()
+	if err != nil && len(a.cfg.Mounts) > 0 {
 		return err
 	}
-	if err := a.fs.EnsureCold(a.cfg.TempDir, a.cfg.HoldDir, a.cfg.ColdPool); err != nil {
-		return err
+	a.table = table
+	for _, m := range a.cfg.CephMounts() {
+		if err := a.fs.EnsureNoBackup(filepath.Join(m, ".tiering")); err != nil {
+			return err
+		}
+		temp, hold := a.cfg.Scratch(m)
+		if err := a.fs.EnsureCold(temp, hold, a.cfg.ColdPool); err != nil {
+			return err
+		}
 	}
 	if a.nc != nil {
 		sub, err := a.nc.Subscribe("cephfs.tiering.open."+a.id, a.onOpenQuery)
@@ -190,10 +204,12 @@ func (a *Agent) consume(ctx context.Context) {
 }
 
 func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
-	if !under(a.cfg.Mount, c.Path) || under(filepath.Join(a.cfg.Mount, ".tiering"), c.Path) {
+	path, vol, ok := a.onVolume(c.Path)
+	if !ok {
 		return
 	}
-	set := a.cfg.RealtimeSet(a.diskFull(ctx))
+	c.Path = path
+	set := a.cfg.RealtimeSet(a.diskFull(ctx, vol))
 	if !set.Match(policy.Meta{Name: filepath.Base(c.Path), Size: c.Size}, time.Now()) {
 		return
 	}
@@ -318,10 +334,20 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		a.release(ctx, key, rec, err)
 		return
 	}
+	placed, err := a.place(rec.Path)
+	if err != nil {
+		a.release(ctx, key, rec, err)
+		return
+	}
+	rec.Path = placed
 	if rec.OnTape() {
+		root, ok := a.volumeOf(rec.Path)
+		if !ok {
+			root = a.cfg.Mount
+		}
 		err := archive.Request{
 			FS: a.fs, Store: a.store, Key: key, Rec: rec,
-			Mount: a.cfg.Mount, Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
+			Mount: root, Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
 			UID: a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
 			HotPool: a.cfg.HotPool, ColdPool: a.cfg.ColdPool,
 			Client: a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
@@ -360,9 +386,14 @@ func (a *Agent) deps(key string, rec record.File) migrate.Deps {
 	if rec.Promote() {
 		pool = a.cfg.HotPool
 	}
+	vol, ok := a.volumeOf(rec.Path)
+	if !ok {
+		vol = a.cfg.CephMounts()[0]
+	}
+	temp, hold := a.cfg.Scratch(vol)
 	return migrate.Deps{
 		FS: a.fs, Store: a.store, Key: key, Limiter: a.lim,
-		ColdPool: a.cfg.ColdPool, Pool: pool, TempDir: a.cfg.TempDir, HoldDir: a.cfg.HoldDir,
+		ColdPool: a.cfg.ColdPool, Pool: pool, TempDir: temp, HoldDir: hold,
 		StableWindow: a.cfg.StableWindow.D(), StableTries: 3,
 		LeaseTTL: a.cfg.LockTTL.D(), MinSize: min, NodeID: a.id,
 		Busy: a.fileBusy,
@@ -513,7 +544,14 @@ func (a *Agent) sweep(ctx context.Context) {
 				}
 				continue
 			}
-			next, err := migrate.Recover(a.fs, a.cfg.TempDir, a.cfg.HoldDir, rec)
+			placed, err := a.place(rec.Path)
+			if err != nil {
+				continue
+			}
+			rec.Path = placed
+			vol, _ := a.volumeOf(placed)
+			temp, hold := a.cfg.Scratch(vol)
+			next, err := migrate.Recover(a.fs, temp, hold, rec)
 			if err != nil {
 				continue
 			}
@@ -529,7 +567,17 @@ func (a *Agent) sweep(ctx context.Context) {
 			if rec.Fence == "" {
 				continue
 			}
-			_ = a.fs.Remove(filepath.Join(a.cfg.HoldDir, rec.Fence+".hold"))
+			placed, err := a.place(rec.Path)
+			if err != nil {
+				continue
+			}
+			rec.Path = placed
+			vol, ok := a.volumeOf(placed)
+			if !ok {
+				continue
+			}
+			_, hold := a.cfg.Scratch(vol)
+			_ = a.fs.Remove(filepath.Join(hold, rec.Fence+".hold"))
 			rec.Fence = ""
 			buf, err := rec.Marshal()
 			if err != nil {
@@ -542,25 +590,26 @@ func (a *Agent) sweep(ctx context.Context) {
 	}
 }
 
-func (a *Agent) diskFull(ctx context.Context) bool {
-	if a.cfg.Policy.Fullness.Percent <= 0 {
+func (a *Agent) diskFull(ctx context.Context, vol string) bool {
+	if a.cfg.Policy.Fullness.Percent <= 0 || vol == "" {
 		return false
 	}
 	a.mu.Lock()
-	if !a.usageAt.IsZero() && time.Since(a.usageAt) < 5*time.Second {
-		full := a.full
+	if s, ok := a.usage[vol]; ok && time.Since(s.at) < 5*time.Second {
 		a.mu.Unlock()
-		return full
+		return s.full
 	}
 	a.mu.Unlock()
-	usage, err := a.fs.Usage(a.cfg.Mount)
+	usage, err := a.fs.Usage(vol)
 	full := err == nil && policy.Full(usage.Total, usage.Avail, a.cfg.Policy.Fullness.Percent)
 	a.mu.Lock()
-	a.usageAt = time.Now()
-	a.full = full
+	if a.usage == nil {
+		a.usage = map[string]usageSample{}
+	}
+	a.usage[vol] = usageSample{at: time.Now(), full: full}
 	a.mu.Unlock()
 	if err != nil && ctx.Err() == nil {
-		a.log.Warn("statfs", "err", err)
+		a.log.Warn("statfs", "mount", vol, "err", err)
 	}
 	return full
 }
@@ -592,20 +641,32 @@ func (a *Agent) runScan(ctx context.Context) {
 	if !a.scanLeader() {
 		return
 	}
-	full := a.diskFull(ctx)
-	set := a.cfg.OfflineSet(full)
-	now := time.Now()
-	tiering := filepath.Join(a.cfg.Mount, ".tiering")
-	reconcile := a.cfg.Policy.Offline.Reconcile
-	if reconcile && a.cfg.HotPool == "" {
+	if a.cfg.Policy.Offline.Reconcile && a.cfg.HotPool == "" {
 		a.log.Warn("reconcile promotes nothing until hot_pool is set")
 	}
+	queued := 0
+	for _, vol := range a.cfg.CephMounts() {
+		n, err := a.scanMount(ctx, vol)
+		queued += n
+		if err != nil && ctx.Err() == nil {
+			a.log.Warn("offline scan", "mount", vol, "queued", n, "err", err)
+		}
+	}
+	a.log.Info("offline scan", "queued", queued)
+}
+
+func (a *Agent) scanMount(ctx context.Context, vol string) (int, error) {
+	full := a.diskFull(ctx, vol)
+	set := a.cfg.OfflineSet(full)
+	now := time.Now()
+	tiering := filepath.Join(vol, ".tiering")
+	reconcile := a.cfg.Policy.Offline.Reconcile
 	queued := 0
 	stamp := set.Stamp(full)
 	if a.cfg.Policy.Archive.Enabled || a.cfg.Archive.Endpoint != "" {
 		stamp += a.cfg.ArchiveRule().Stamp()
 	}
-	err := scan.Walk(ctx, a.fs, a.store, a.cfg.Mount, stamp,
+	err := scan.Walk(ctx, a.fs, a.store, vol, stamp,
 		func(path string) bool { return under(tiering, path) },
 		func(path string, info fsys.Info) bool {
 			if reconcile || a.cfg.Policy.Archive.Enabled || a.cfg.Archive.Endpoint != "" {
@@ -619,11 +680,7 @@ func (a *Agent) runScan(ctx context.Context) {
 			}
 		},
 	)
-	if err != nil && ctx.Err() == nil {
-		a.log.Warn("offline scan", "queued", queued, "full", full, "err", err)
-		return
-	}
-	a.log.Info("offline scan", "queued", queued, "full", full)
+	return queued, err
 }
 
 func (a *Agent) meta(path string, info fsys.Info) policy.Meta {
@@ -706,7 +763,11 @@ func (a *Agent) tapeAction(path string, info fsys.Info, now time.Time) (to, reca
 		!(policy.Set{Hot: a.cfg.Policy.HotExtensions}).Match(policy.Meta{Name: filepath.Base(path), Size: 1}, now) {
 		return "", "", false
 	}
-	rel, err := filepath.Rel(a.cfg.Mount, path)
+	root, ok := a.volumeOf(path)
+	if !ok {
+		root = a.cfg.Mount
+	}
+	rel, err := filepath.Rel(root, path)
 	if err != nil {
 		return "", "", false
 	}
@@ -1139,6 +1200,28 @@ func newFence() string {
 		return fmt.Sprintf("f%x", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b[:])
+}
+
+func (a *Agent) place(path string) (string, error) {
+	return volume.Place(path, a.cfg.CephMounts(), a.table)
+}
+
+func (a *Agent) volumeOf(path string) (string, bool) {
+	return volume.Containing(a.cfg.CephMounts(), path)
+}
+
+// onVolume rewrites a bind-mount path onto its CephFS mount and rejects the
+// scratch directory on that mount.
+func (a *Agent) onVolume(path string) (placed, vol string, ok bool) {
+	placed, err := a.place(path)
+	if err != nil {
+		return "", "", false
+	}
+	vol, ok = a.volumeOf(placed)
+	if !ok || under(filepath.Join(vol, ".tiering"), placed) {
+		return "", "", false
+	}
+	return placed, vol, true
 }
 
 func under(root, path string) bool {

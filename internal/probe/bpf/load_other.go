@@ -8,6 +8,6 @@ import (
 	"cephfs-tiering/internal/probe"
 )
 
-func New(string, string, bool) (probe.Probe, error) {
+func New(string, []string, bool) (probe.Probe, error) {
 	return nil, fmt.Errorf("ebpf probe requires linux")
 }

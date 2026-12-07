@@ -30,23 +30,53 @@ type Probe struct {
 	once  sync.Once
 }
 
-func New(mount string, onlyNew bool) (probe.Probe, error) {
+func New(mounts []string, onlyNew bool) (probe.Probe, error) {
+	if len(mounts) == 0 {
+		return nil, fmt.Errorf("no CephFS mount to probe")
+	}
 	fd, err := unix.FanotifyInit(unix.FAN_CLOEXEC|unix.FAN_NONBLOCK, uint(unix.O_RDONLY))
 	if err != nil {
 		return nil, fmt.Errorf("fanotify_init: %w", err)
 	}
 	mask := uint64(unix.FAN_OPEN | unix.FAN_CLOSE)
-	if err := unix.FanotifyMark(fd, unix.FAN_MARK_ADD|unix.FAN_MARK_MOUNT, mask, unix.AT_FDCWD, mount); err != nil {
+	if err := markMounts(fd, mounts, mask); err != nil {
 		unix.Close(fd)
-		return nil, fmt.Errorf("fanotify_mark %s: %w", mount, err)
+		return nil, err
 	}
 	return &Probe{
-		mount: mount,
+		mount: mounts[0],
 		fd:    fd,
 		tr:    probe.NewTracker(onlyNew),
 		self:  os.Getpid(),
 		pids:  map[int]bool{os.Getpid(): true},
 	}, nil
+}
+
+// markMounts watches each CephFS, including letter bind mounts of the same
+// filesystem. A mount mark does not see those binds, so a gateway with more
+// than one CephFS requires the filesystem mark.
+func markMounts(fd int, mounts []string, mask uint64) error {
+	marked := true
+	for _, m := range mounts {
+		err := unix.FanotifyMark(fd, unix.FAN_MARK_ADD|unix.FAN_MARK_FILESYSTEM, mask, unix.AT_FDCWD, m)
+		if err != nil {
+			marked = false
+			break
+		}
+	}
+	if marked {
+		return nil
+	}
+	for _, m := range mounts {
+		_ = unix.FanotifyMark(fd, unix.FAN_MARK_REMOVE|unix.FAN_MARK_FILESYSTEM, mask, unix.AT_FDCWD, m)
+		if err := unix.FanotifyMark(fd, unix.FAN_MARK_ADD|unix.FAN_MARK_MOUNT, mask, unix.AT_FDCWD, m); err != nil {
+			return fmt.Errorf("fanotify_mark %s: %w", m, err)
+		}
+	}
+	if len(mounts) > 1 {
+		return fmt.Errorf("fanotify filesystem mark is required to see letter bind mounts")
+	}
+	return nil
 }
 
 func (p *Probe) IsOpen(dev, ino uint64) bool { return p.tr.IsOpen(dev, ino) }

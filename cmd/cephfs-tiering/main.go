@@ -8,8 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +23,7 @@ import (
 	"cephfs-tiering/internal/probe/bpf"
 	"cephfs-tiering/internal/probe/fan"
 	"cephfs-tiering/internal/record"
+	"cephfs-tiering/internal/volume"
 )
 
 const usageText = `cephfs-tiering runs on each gateway that exports CephFS over knfsd.
@@ -204,10 +203,13 @@ func inject(configPath, path, to string) {
 		fmt.Fprintln(os.Stderr, "archive.endpoint is not configured")
 		os.Exit(1)
 	}
-	if !underMount(cfg.Mount, path) {
-		fmt.Fprintf(os.Stderr, "%s is outside %s\n", path, cfg.Mount)
+	table, _ := volume.Load()
+	placed, err := volume.Place(path, cfg.CephMounts(), table)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
 		os.Exit(1)
 	}
+	path = placed
 	osfs := fsys.NewOS()
 	info, err := osfs.Stat(path)
 	if err != nil {
@@ -238,15 +240,6 @@ func inject(configPath, path, to string) {
 	fmt.Printf("queued %s -> %s (%s)\n", path, to, key)
 }
 
-func underMount(root, path string) bool {
-	root = filepath.Clean(root)
-	path = filepath.Clean(path)
-	if path == root {
-		return false
-	}
-	return strings.HasPrefix(path, root+string(filepath.Separator))
-}
-
 func load(args []string) config.Config {
 	fs := flag.NewFlagSet("cephfs-tiering", flag.ExitOnError)
 	path := fs.String("c", "", "config file")
@@ -269,17 +262,17 @@ func openProbe(cfg config.Config) (probe.Probe, error) {
 	case "none":
 		return nil, nil
 	case "fanotify":
-		return fan.New(cfg.Mount, onlyNew)
+		return fan.New(cfg.CephMounts(), onlyNew)
 	case "ebpf":
-		return bpf.New(cfg.ProbeObject, cfg.Mount, onlyNew)
+		return bpf.New(cfg.ProbeObject, cfg.CephMounts(), onlyNew)
 	case "auto":
-		p, err := bpf.New(cfg.ProbeObject, cfg.Mount, onlyNew)
+		p, err := bpf.New(cfg.ProbeObject, cfg.CephMounts(), onlyNew)
 		if err == nil {
 			slog.Info("probe", "kind", "ebpf", "object", cfg.ProbeObject)
 			return p, nil
 		}
 		slog.Warn("ebpf probe unavailable", "err", err)
-		fp, ferr := fan.New(cfg.Mount, onlyNew)
+		fp, ferr := fan.New(cfg.CephMounts(), onlyNew)
 		if ferr != nil {
 			return nil, fmt.Errorf("ebpf: %v; fanotify: %w", err, ferr)
 		}

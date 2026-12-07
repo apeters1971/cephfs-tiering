@@ -31,7 +31,7 @@ type Probe struct {
 	once    sync.Once
 }
 
-func New(objectPath, mount string, onlyNew bool) (*Probe, error) {
+func New(objectPath string, mounts []string, onlyNew bool) (*Probe, error) {
 	if objectPath == "" {
 		return nil, fmt.Errorf("ebpf object path is empty; build it with 'make bpf' on the gateway")
 	}
@@ -49,19 +49,13 @@ func New(objectPath, mount string, onlyNew bool) (*Probe, error) {
 			coll.Close()
 		}
 	}()
-	var st unix.Stat_t
-	if err := unix.Stat(mount, &st); err != nil {
-		return nil, fmt.Errorf("stat %s: %w", mount, err)
-	}
 	tgid := uint32(os.Getpid())
 	one := uint8(1)
 	if err := coll.Maps["ignore_tgid"].Update(&tgid, &one, ebpf.UpdateAny); err != nil {
 		return nil, fmt.Errorf("ignore tgid: %w", err)
 	}
-	var zero uint32
-	dev := uint64(st.Dev)
-	if err := coll.Maps["target_dev"].Update(&zero, &dev, ebpf.UpdateAny); err != nil {
-		return nil, fmt.Errorf("target dev: %w", err)
+	if err := watchDevs(coll, mounts); err != nil {
+		return nil, err
 	}
 	var links []link.Link
 	for _, name := range []string{"on_open", "on_close"} {
@@ -94,6 +88,38 @@ func New(objectPath, mount string, onlyNew bool) (*Probe, error) {
 		drops:   coll.Maps["drops"],
 		states:  coll.Maps["states"],
 	}, nil
+}
+
+func watchDevs(coll *ebpf.Collection, mounts []string) error {
+	if len(mounts) == 0 {
+		return fmt.Errorf("no CephFS mount to probe")
+	}
+	var devs []uint64
+	for _, m := range mounts {
+		var st unix.Stat_t
+		if err := unix.Stat(m, &st); err != nil {
+			return fmt.Errorf("stat %s: %w", m, err)
+		}
+		devs = append(devs, uint64(st.Dev))
+	}
+	if m := coll.Maps["vol_devs"]; m != nil {
+		one := uint8(1)
+		for _, dev := range devs {
+			d := uint32(dev)
+			if err := m.Update(&d, &one, ebpf.UpdateAny); err != nil {
+				return fmt.Errorf("vol dev: %w", err)
+			}
+		}
+		return nil
+	}
+	if len(devs) == 1 {
+		var zero uint32
+		if err := coll.Maps["target_dev"].Update(&zero, &devs[0], ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("target dev: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("probe object watches one filesystem; rebuild it with make bpf")
 }
 
 func (p *Probe) Close() error {

@@ -17,7 +17,18 @@
 # and its share is given to the ones that remain.
 
 node_id: gw-1
+# The tree knfsd exports. hpack walks this path.
 mount: /mnt/cephfs
+# Real CephFS mount points, when `mount` is only a set of letter bind mounts
+# onto them. Each gets its own .tiering directory. rename cannot move a file
+# from a bind mount onto a different mount point, so the daemon rewrites the
+# path onto the CephFS mount first. Leave this out when `mount` is the CephFS.
+# mounts:
+#   - /ceph/fs1
+#   - /ceph/fs2
+#   - /ceph/fs3
+#   - /ceph/fs4
+#   - /ceph/fs5
 # Used by `migrate -to hot`. The automatic policies do not read this.
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
