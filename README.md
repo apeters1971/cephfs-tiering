@@ -4,6 +4,12 @@
 
 Two paths select files for the disk pools. Both write the same record into a shared key-value store, and the same copier publishes the object with a rename that can be rolled back if a write lands in the gap. A third path copies a file to tape and seals the inode.
 
+## Gateways
+
+About four NFS clients sit above eight gateways. Each gateway has a 100GE link, mounts the CephFS filesystems, and runs `cephfs-tiering`. Those mounts reach five CephFS filesystems on one RADOS store.
+
+![O(4) NFS clients above eight 100GE gateways. Each gateway mounts CephFS and runs cephfs-tiering. Below them, five CephFS filesystems share one RADOS store.](docs/gateways.png)
+
 ## Tiers
 
 A new file is created on the performance pool. It moves to capacity while it is still a normal file, and to archive only through the tape path. Recall writes the bytes back and restores the saved owner, mode, and ACL.
