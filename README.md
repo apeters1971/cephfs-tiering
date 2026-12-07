@@ -1,16 +1,26 @@
 # cephfs-tiering
 
-`cephfs-tiering` runs on the gateway nodes that export CephFS over knfsd. It moves files between the hot pool and the cold pool. One process handles the CephFS mounts on that gateway. NFS client I/O shows up in that process because knfsd enters the local VFS. The online policy only demotes. The offline walk demotes too, and with `policy.offline.reconcile` it also promotes a file whose pool disagrees with that policy. An operator can move one file either way with `migrate`.
+`cephfs-tiering` runs on the gateway nodes that export CephFS over knfsd. It moves files between the hot, warm, and cold pools. One process runs on each gateway and handles every CephFS mounted there. NFS client I/O shows up in that process because knfsd enters the local VFS.
 
-Two paths select files for the disk pools. Both write the same record into a shared key-value store, and the same copier publishes the object with a rename that can be rolled back if a write lands in the gap. A third path copies a file to tape and seals the inode.
+Files are selected in two ways. A probe sees each file close, and a periodic walk applies age and size rules to the whole tree. Both write the same record into a key-value store shared by all gateways. One gateway claims the record and moves the file. Between the two disk pools the move is a copy followed by a rename, which is rolled back if a write lands in the gap. To tape the move is an upload followed by sealing the inode. An operator can also move a single file with `migrate`. Optionally, the same daemon schedules per-user HPACK backups and serves a dashboard.
 
 ## Gateways
 
-NFS clients on the order of 10 000, 20 000, 30 000 sit above eight gateways. Each gateway has a 100GE link, mounts the CephFS filesystems, and runs `cephfs-tiering`. Those mounts reach five CephFS filesystems. Under them, one RADOS store keeps the hot tier on NVMe and the warm tier on HDD. CTA, reached over XRootD, is the cold tape tier below that store.
+Several thousand NFS clients can connect to the gateways. There are eight, each with a 100GE link, and each runs `cephfs-tiering`. Every gateway mounts the five CephFS filesystems at `/dhome00` to `/dhome04` and exports `/cern/home`, whose `a` to `z` directories are bind mounts into those five. One RADOS store sits under the filesystems and keeps the hot tier on NVMe and the warm tier on HDD. CTA, reached over XRootD, is the cold tape tier below that store.
 
-![NFS clients at O(4), about 10k to 30k, above eight 100GE gateways running cephfs-tiering. Five CephFS filesystems sit on a RADOS store with an NVMe hot layer and an HDD warm layer. CTA XRootD tape is the cold tier underneath.](docs/gateways.png)
+![Several thousand NFS clients above eight 100GE gateways running cephfs-tiering. Five CephFS filesystems sit on a RADOS store with an NVMe hot layer and an HDD warm layer. CTA XRootD tape is the cold tier underneath.](docs/gateways.png)
 
 ## Tiers
+
+Each tier has three names: a temperature, a role used by `migrate` and the recall xattr, and the config key or service that holds the data.
+
+| Temperature | Role | Where the bytes are |
+| --- | --- | --- |
+| hot | performance | `hot_pool`, NVMe |
+| warm | capacity | `cold_pool`, HDD |
+| cold | archive | `archive.endpoint`, CTA tape |
+
+`cold_pool` is the warm disk pool. The key keeps its name for compatibility. "Demote" below means hot to warm, and "promote" means warm to hot.
 
 A new file is created on the performance pool. It moves to capacity while it is still a normal file, and to archive only through the tape path. Recall writes the bytes back and restores the saved owner, mode, and ACL.
 
@@ -27,44 +37,52 @@ A new file is created on the performance pool. It moves to capacity while it is 
 
 The online close path only demotes. Fullness only demotes. Reconcile is what moves a file from capacity back to performance when the offline policy says it belongs there. An archived file is owned by `archive.uid`:`archive.gid` with mode `000` and no ACL, so clients get `EACCES` until a recall.
 
-**Online.** The probe watches `open` and `close` on the mount. When the last close of a file this process saw created arrives, the realtime policy decides whether to queue it. A file is queued when it is at least `min_size`, at least `policy.realtime.min_bytes`, and its extension is allowed. Extensions on `policy.hot_extensions` stay hot. `policy.cold_extensions`, when set, is the only set of extensions that may move. This path is driven by client activity: a close is the trigger, and a file that is never closed on this gateway is never seen here.
+**Online.** The probe watches `open` and `close` on every configured CephFS. When the last close of a file this process saw created arrives, the realtime policy decides whether to queue it. A file is queued when it is at least `min_size`, at least `policy.realtime.min_bytes`, and its extension is allowed. Extensions on `policy.hot_extensions` stay hot. `policy.cold_extensions`, when set, is the only set of extensions that may move. This path is driven by client activity: a close is the trigger, and a file that is never closed on this gateway is never seen here.
 
-**Offline.** A timer walks the mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs. `policy.offline.reconcile` compares each file's `ceph.file.layout.pool` with the tier that policy describes. A hot-pool file the policy wants cold is queued for demotion. A cold-pool file the policy wants hot is queued for promotion onto `hot_pool`. Promotion waits while the mount is over the fullness threshold, and it is skipped when `hot_pool` is empty. A file already on the wanted pool is left there.
+**Offline.** A timer walks each CephFS mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs. `policy.offline.reconcile` compares each file's `ceph.file.layout.pool` with the tier that policy describes. A `hot_pool` file the policy selects is queued for demotion onto `cold_pool`. A `cold_pool` file the policy no longer selects is queued for promotion onto `hot_pool`. Promotion waits while that filesystem is over the fullness threshold, and it is skipped when `hot_pool` is empty. A file already on the wanted pool is left there.
 
-**Fullness.** Both paths also watch how full the mount is. When used space reaches `policy.fullness.percent`, the size cutoff drops to `policy.fullness.min_bytes` and the walk stops requiring an old atime or mtime, so large files move before the volume returns `ENOSPC`. `percent: 0` disables that guard. The check is a `statfs` sample, taken at most every 5 seconds, on the close path and at the start of a walk.
+**Fullness.** Both paths also watch how full the filesystem holding the file is. When used space reaches `policy.fullness.percent`, the size cutoff drops to `policy.fullness.min_bytes` and the walk stops requiring an old atime or mtime, so large files move before the volume returns `ENOSPC`. `percent: 0` disables that guard. The check is a `statfs` sample, taken at most every 5 seconds, on the close path and at the start of a walk.
 
 **By hand.** `cephfs-tiering migrate -to capacity` (alias `warm`) or `-to performance` (alias `hot`) queues one file and skips the size, extension, and age rules. `-to performance` copies it onto `hot_pool`. `enqueue` is a demotion onto the capacity pool. The gateway that owns the inode claims the record; this does not have to be the machine where the command was run.
 
-**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there, under `archive.prefix` plus its path relative to `mount`, when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint. After the upload the inode is owned by `archive.uid`:`archive.gid`, mode `000`, with no POSIX ACL. The previous uid, gid, mode, and ACL are stored in `user.cephfs.tier.*`. NFS and unprivileged CephFS clients then get `EACCES`. Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity, and clears the request. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
+**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there, under `archive.prefix` plus its path relative to the CephFS mount that holds it, when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint. After the upload the inode is owned by `archive.uid`:`archive.gid`, mode `000`, with no POSIX ACL. The previous uid, gid, mode, and ACL are stored in `user.cephfs.tier.*`. NFS and unprivileged CephFS clients then get `EACCES`. Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity, and clears the request. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
 
-**Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under the mount. With `mount` set to `/cern/home`, level 2 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
+**Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under `mount`. With `mount` set to `/cern/home`, level 2 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
 
-**Dashboard.** Each gateway serves `https://<gateway>:8443` with the certificate in `dashboard.cert`. The first start creates a self-signed pair. The browser asks for `dashboard.user` and `dashboard.password`, which start as `admin` and `adminsecret`. The tiering counts, the backup totals, and both 24-hour timelines are the shared store, so every gateway's page shows the same cluster. Each gateway writes the migrations and backups it finished into that store, in 15-minute steps. Backup shows how many trees have a full archive, how many are running, and the uncompressed size of the current full and incremental images. Set `dashboard.enabled` to `false` to leave the page off.
+**Dashboard.** Each gateway serves `https://<gateway>:8443` with the certificate in `dashboard.cert`. The first start creates a self-signed pair. The browser asks for `dashboard.user` and `dashboard.password`, which start as `admin` and `adminsecret`. The tiering counts, the backup totals, and both 24-hour timelines come from the shared store, so every gateway's page shows the same cluster. Each gateway writes the migrations and backups it finished into that store, in 15-minute steps. Backup shows how many trees have a full archive, how many are running, and the uncompressed size of the current full and incremental images. Set `dashboard.enabled` to `false` to leave the page off.
 
 ## Layout
 
 ```
-cmd/cephfs-tiering          run, status, enqueue
+cmd/cephfs-tiering          run, status, enqueue, migrate
+internal/config             YAML, defaults, ${hostname}, validation
 internal/probe              eBPF and fanotify open/close probes
 internal/cluster            embedded NATS JetStream
 internal/store              KV interface, memory store, NATS store
-internal/agent              claim loop, heartbeats, rate share, offline scan, backup
-internal/backup             per-directory hpack full, incremental, and merge
+internal/membership         gateway heartbeats
+internal/agent              claim loop, rate share, offline scan, backup scheduling
+internal/volume             map a bind-mount path onto its CephFS mount
+internal/fsys               filesystem operations, and an in-memory fake for tests
 internal/policy             extension, size, age, and fullness rules
 internal/scan               CephFS rctime tree walk
 internal/migrate            copy, freeze, rename, rollback, crash recovery
+internal/archive            XRootD upload, seal, and recall
+internal/manual             records queued by the migrate command
+internal/backup             per-directory hpack full, incremental, and merge
+internal/dash               HTTPS dashboard
 internal/rate               cluster budget split and token bucket
 internal/record             file and gateway documents
 config.example.yaml
 deploy/cephfs-tiering.service
+packaging/                  RPM spec and build script
 ```
 
 ## What happens to a new file
 
 1. A client creates a file through NFS. knfsd calls `vfs_open` and later `filp_close` on the gateway that served the RPC.
 2. The probe counts opens for regular files on the CephFS superblock (`0x00c36400`). When the last close happens for a file this process saw created, it emits the path, device, and inode.
-3. The agent writes a `hot` record into the JetStream KV when the realtime policy matches. The file has to sit on the mount, outside `<mount>/.tiering`, and be at least `min_size`. A file at least `policy.realtime.min_bytes` is queued on close. An extension on the hot list stays where it is.
-4. After `min_idle` (default 30s) the preferred gateway claims the record, copies it onto the cold pool, and renames the copy into place.
+3. A path seen through a letter bind such as `/cern/home/a/...` is rewritten onto its CephFS mount, for example `/dhome00/a/...`. The agent writes a `hot` record into the JetStream KV when the realtime policy matches. The file has to sit on a configured CephFS, outside that filesystem's `.tiering` directory, and be at least `min_size`. A file at least `policy.realtime.min_bytes` is queued on close. An extension on the hot list stays where it is.
+4. After `min_idle` (default 30s) the preferred gateway claims the record, copies it onto `cold_pool`, and renames the copy into place.
 5. The record becomes `cold`. The path is unchanged. The inode number changes, because the rename replaces the directory entry.
 
 `include_rewrites: false` (the default) queues only files the probe saw created, or opened while they were still empty. Set it to `true` to also queue files that were rewritten and then closed.
@@ -75,9 +93,9 @@ deploy/cephfs-tiering.service
 
 `probe: auto` loads the eBPF object and, if that fails, falls back to fanotify. `ebpf` and `fanotify` force one implementation.
 
-The eBPF program (`internal/probe/bpf/probe.c`) attaches fentry probes to `vfs_open` and `filp_close`. It needs Linux 5.10 or newer for `bpf_d_path`, plus kernel BTF. A hash map of at most 2^20 inodes tracks the open count. A created file is one opened with `FMODE_CREATED`, or one whose size is 0 at open. On the last close of a created or written file, one event is written to a 4 MiB ring buffer. The migrator's own pid is in an ignore map, so its reads and the temp-file writes are not candidates. If the ring buffer drops an event, the probe is degraded for 30 seconds and the agent starts no new migrations.
+The eBPF program (`internal/probe/bpf/probe.c`) attaches fentry probes to `vfs_open` and `filp_close`. It needs Linux 5.10 or newer for `bpf_d_path`, plus kernel BTF. It keeps files whose superblock is one of the configured CephFS devices, up to eight, so opens through a letter bind mount are seen too. An object built before multi-mount support watches only one device; rebuild it with `make bpf` when `mounts` lists more than one. A hash map of at most 2^20 inodes tracks the open count. A created file is one opened with `FMODE_CREATED`, or one whose size is 0 at open. On the last close of a created or written file, one event is written to a 4 MiB ring buffer. The migrator's own pid is in an ignore map, so its reads and the temp-file writes are not candidates. If the ring buffer drops an event, the probe is degraded for 30 seconds and the agent starts no new migrations.
 
-Fanotify marks the mount with `FAN_OPEN|FAN_CLOSE` and keeps the same open accounting in userspace. It ignores threads whose TGID is this process, and it ignores paths that end in ` (deleted)`.
+Fanotify puts a filesystem mark (`FAN_MARK_FILESYSTEM`) with `FAN_OPEN|FAN_CLOSE` on each CephFS, which also covers its bind mounts, and keeps the same open accounting in userspace. If the kernel refuses that mark, it falls back to a mount mark, which works only for a single mount. It ignores threads whose TGID is this process, and it ignores paths that end in ` (deleted)`.
 
 Before a copy, and again after the freeze, the agent asks whether the inode is still open. It checks the local probe and sends `cephfs.tiering.open.<id>` to every other live gateway (300 ms). A timeout, a parse error, or any answer other than `0` is treated as open, and the migration waits.
 
@@ -89,13 +107,13 @@ Before a copy, and again after the freeze, the agent asks whether the inode is s
 
 `policy.realtime.min_bytes` is the close-path cutoff. A file at least that big is queued when the probe sees it close. Zero means the close path uses `min_size` and nothing higher. Files under the cutoff wait for the offline walk.
 
-`policy.fullness` is the ENOSPC guard. When the mount is at least `percent` full, both the close path and the scanner queue files of at least `min_bytes`, and the scanner stops requiring an old atime or mtime. `percent: 0` turns the guard off. The agent samples `statfs` at most every 5 seconds. A failed sample does not trigger the guard.
+`policy.fullness` is the ENOSPC guard. When a CephFS is at least `percent` full, both the close path and the scanner queue files of at least `min_bytes`, and the scanner stops requiring an old atime or mtime. `percent: 0` turns the guard off. The agent samples `statfs` at most every 5 seconds. A failed sample does not trigger the guard.
 
-`policy.offline.enabled` turns on a walk of the whole mount. The lexicographically first gateway that is currently heartbeating runs it, starting about 20 seconds after process start and then every `interval` (default 24h when enabled and the interval is omitted). The walk reads `ceph.dir.rctime` on each directory. That xattr is the newest change time anywhere under the directory, as `seconds.nanoseconds`. After a directory is listed, the value is stored in the KV under `scan.<sha256 of the path>` together with a stamp of the rules that were applied. The next pass skips a directory whose rctime and stamp are unchanged, which also skips everything beneath it. A directory whose rctime moves during the listing is left unrecorded, so the following pass visits it again. A policy edit changes the stamp, so the next pass walks from scratch. If the xattr is missing, that directory is listed every pass.
+`policy.offline.enabled` turns on a walk of every configured CephFS. The lexicographically first gateway that is currently heartbeating runs it, starting about 20 seconds after process start and then every `interval` (default 24h when enabled and the interval is omitted). The walk reads `ceph.dir.rctime` on each directory. That xattr is the newest change time anywhere under the directory, as `seconds.nanoseconds`. After a directory is listed, the value is stored in the KV under `scan.<sha256 of the path>` together with a stamp of the rules that were applied. The next pass skips a directory whose rctime and stamp are unchanged, which also skips everything beneath it. A directory whose rctime moves during the listing is left unrecorded, so the following pass visits it again. A policy edit changes the stamp, so the next pass walks from scratch. If the xattr is missing, that directory is listed every pass.
 
 The walk has its own size and extension fields. `policy.offline.hot_extensions` is added to the shared hot list. A non-empty `policy.offline.cold_extensions` replaces the shared allow-list for the walk. `access_age` and `modify_age` are independent: a file is queued when it has not been accessed for that long, or when it has not been modified for that long. Zero disables that clock. With both zero, the name and the size are enough. A zero atime or mtime is treated as unknown and does not count as old. Durations use Go units, so 30 days is `720h`.
 
-`policy.offline.reconcile` makes the walk correct the pool as well as select new demotions. It reads `ceph.file.layout.pool`. A missing attribute is treated as the hot pool. A pool that is neither `hot_pool` nor `cold_pool` is left alone. A file on the cold pool that the offline policy does not select is promoted. A file on the hot pool that the policy selects is demoted. While the mount is over `policy.fullness.percent`, promotions are not queued. `hot_pool` is required for a promotion. Turning reconcile on changes the scan stamp, so the next pass walks the tree again.
+`policy.offline.reconcile` makes the walk correct the pool as well as select new demotions. It reads `ceph.file.layout.pool`. A missing attribute is treated as `hot_pool`. A pool that is neither `hot_pool` nor `cold_pool` is left alone. A file on `cold_pool` that the offline policy does not select is promoted. A file on `hot_pool` that the policy selects is demoted. While that filesystem is over `policy.fullness.percent`, promotions are not queued. `hot_pool` is required for a promotion. Turning reconcile on changes the scan stamp, so the next pass walks the tree again.
 
 ## Shared store
 
@@ -104,24 +122,29 @@ Each process embeds a NATS server and a JetStream KV bucket named `tiering`.
 - `file.<dev>.<ino>` is one file. Values are JSON (`internal/record`).
 - `gw.<id>` is that gateway's heartbeat, rewritten every 2 seconds.
 - `scan.<sha256>` is one directory's `ceph.dir.rctime` and the policy stamp from the offline walk.
+- `bk.<sha256>` is one backup tree: its owning gateway, current full and incremental, and next run.
+- `hist.<id>` is that gateway's 24-hour dashboard timeline.
 
 Updates that must not race use compare-and-swap on the JetStream revision. Heartbeats are unconditional puts.
 
 With three or more `nats.peers` the bucket is created with 3 replicas. A quorum of those nodes has to be up before the bucket can be created; the open retries for 30 seconds and then the process exits. One or two peers use a single replica, so that deployment does not survive a gateway loss. A cluster is formed only when `cluster_advertise` is set and at least two peers are listed. The peers list includes this node; its own address is not added as a route.
 
-`status` and `enqueue` dial the local client port and bind the existing bucket. They do not start a second server. If `nats.listen` is `0.0.0.0` or `::`, those commands dial `127.0.0.1`.
+`status`, `enqueue`, and `migrate` dial the local client port and bind the existing bucket. They do not start a second server. If `nats.listen` is `0.0.0.0` or `::`, those commands dial `127.0.0.1`.
 
 ### File states
 
 | State | Meaning |
 | --- | --- |
-| `hot` | Waiting to move onto the cold pool. `not_before` holds a retry backoff. |
-| `promote` | Waiting to move onto the hot pool. A manual `migrate -to hot` uses this. |
+| `hot` | Waiting to move onto `cold_pool` (warm). `not_before` holds a retry backoff. |
+| `promote` | Waiting to move onto `hot_pool`, from reconcile or `migrate -to performance`. |
+| `archive` | Waiting to be copied to tape. |
+| `recall` | Waiting to come back from tape. `recall_to` is `performance` or `capacity`. |
 | `claimed` | A gateway owns it and holds a lease. |
 | `migrating` | Freeze finished; the rename is in progress. `frozen_size` and `frozen_mtime` are the snapshot. |
-| `cold` | The path now names the cold-pool file. `inode` is the new inode. |
-| `promoted` | The path now names the hot-pool file after a manual promotion. |
-| `skipped` | Not a regular file, below `min_size`, or the temp directory is on another volume. |
+| `cold` | The path now names the `cold_pool` file, after a demotion or a recall to capacity. `inode` is the new inode. |
+| `promoted` | The path now names the `hot_pool` file, after a promotion or a recall to performance. |
+| `archived` | The bytes are on tape and the inode is sealed. |
+| `skipped` | Not a regular file, below `min_size`, or the temp directory is on another mount. |
 | `error` | `max_attempts` (default 8) exhausted, or recovery found the source gone. |
 
 `fence` is a random name used for this attempt's temp and hold files. `owner` and `lease_until` are set while the attempt is running. `seen` is the last time a probe event or enqueue touched the record.
@@ -159,7 +182,7 @@ The mechanism that would remove the inode change and the rollback window is an M
 
 ## Rate
 
-Two numbers are configured per gateway, and two for the cluster. `0` on any rate means unlimited. `gateway.max_tasks: 0` is rewritten to 2; a rate of 0 is the way to pause a dimension.
+Three limits are configured per gateway, and two for the cluster. `0` on any rate means unlimited. `gateway.max_tasks: 0` is rewritten to 2; a rate of 0 is the way to pause a dimension.
 
 | Key | Scope |
 | --- | --- |
@@ -175,16 +198,21 @@ The byte limiter is a token bucket with one second of burst. The file limiter is
 
 ## Configuration
 
-One process handles one gateway. `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto the CephFS mount before the rename, because `rename` cannot cross mount points. Every file under those mounts is in scope, except `<mount>/.tiering`. A gateway that does not share this export is another process with its own `node_id` and NATS ports. List both in `nats.peers` if they should share one bucket. They then count as two gateways for the rate split.
+One process runs on each gateway, and every gateway uses the same file.
 
-`temp_dir` and `hold_dir` apply only when `mounts` is omitted. They must be directories on `mount` and default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. With `mounts`, each CephFS gets `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`; a single temp directory cannot serve all five. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips that tree. The backup image directory gets the same marker at its top level. `node_id` matches `[A-Za-z0-9_-]+`. `${hostname}` in `node_id` or `nats.cluster_advertise` is replaced with this machine's short name, the part before the first dot, so one file is used on every gateway. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
+**Mounts.** `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto its CephFS mount before the rename, because Linux `rename` cannot cross mount points, even two mounts of the same filesystem. Leave `mounts` out when `mount` is itself the only CephFS.
 
-This file is the same on every gateway. `${hostname}` becomes that machine's short name when the process starts. The same text is in `config.example.yaml`.
+**Scratch directories.** Each CephFS gets `.tiering/tmp` and `.tiering/hold` at its top, for example `/dhome00/.tiering/tmp`. Files there are never migrated. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips it. The backup image directory gets the same marker at its top level. `temp_dir` and `hold_dir` override the paths only when `mounts` is omitted, and must then be on `mount`.
+
+**Gateway identity.** `node_id` matches `[A-Za-z0-9_-]+`. `${hostname}` in `node_id` or `nats.cluster_advertise` is replaced with this machine's short name, the part before the first dot, so `cern-nfs-stateless-03.cern.ch` runs as `cern-nfs-stateless-03`. `nats.cluster_advertise` is the `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address.
+
+**Rates.** Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
+
+This is the shipped `config.example.yaml`, with some comments shortened.
 
 ```yaml
-# One process per gateway.
+# One process per gateway. The same file runs on every gateway.
 # The RPM installs this file as /etc/cephfs-tiering/config.yaml.
-# Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
 
 node_id: ${hostname}
 # The tree knfsd exports. hpack walks this path.
@@ -214,8 +242,8 @@ min_size: 1048576
 
 # hot_extensions never migrate. An empty cold_extensions list allows every
 # other extension. realtime.min_bytes queues a file as soon as it closes.
-# fullness lowers that cutoff while the mount is at least percent full.
-# offline walks the mount. It stores each directory's ceph.dir.rctime and
+# fullness lowers that cutoff while a CephFS is at least percent full.
+# offline walks each CephFS. It stores each directory's ceph.dir.rctime and
 # skips a subtree that has not changed. access_age and modify_age are
 # independent: either clock being old enough qualifies the file. Zero
 # disables that clock. Durations use Go's units (720h is 30 days).
@@ -362,7 +390,7 @@ The RPM installs:
 | `/usr/lib/systemd/system/cephfs-tiering.service` | systemd unit |
 | `/etc/cephfs-tiering/config.yaml` | config, not replaced on upgrade |
 
-The package reloads systemd and does not enable the service. The shipped config is the example: edit it, then start the agent.
+The package reloads systemd and does not enable the service. The shipped config is the example above. Check the pools, `archive.endpoint`, `backup.zip_prefix`, and the dashboard password, then start the agent.
 
 ```
 systemctl enable --now cephfs-tiering
@@ -378,4 +406,4 @@ cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to performance /cern/
 cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to archive /cern/home/a/username/file
 ```
 
-`run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `migrate` queues one regular file under `mount`. `-to capacity` (alias `warm`) demotes it onto `cold_pool`. `-to performance` (alias `hot`) promotes it and requires `hot_pool`. `-to archive` (alias `cold`) copies it to the XRootD endpoint. A file already on tape is pulled back when the target is `performance` or `capacity`. A file that is already claimed is left alone. `enqueue` demotes onto the capacity pool. The same requests can be queued by writing `user.cephfs.tier.archive` or `user.cephfs.tier.recall`; the scan clears them after the move.
+`run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `migrate` queues one regular file. A path under `/cern/home` is rewritten onto its CephFS mount first. `-to capacity` (alias `warm`) demotes it onto `cold_pool`. `-to performance` (alias `hot`) promotes it and requires `hot_pool`. `-to archive` (alias `cold`) copies it to the XRootD endpoint. A file already on tape is pulled back when the target is `performance` or `capacity`. A file that is already claimed is left alone. `enqueue` demotes onto the capacity pool. The same requests can be queued by writing `user.cephfs.tier.archive` or `user.cephfs.tier.recall`; the scan clears them after the move.
