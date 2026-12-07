@@ -1,4 +1,5 @@
 /bin/
+/dist/
 /.gocache/
 /internal/probe/bpf/vmlinux.h
 /internal/probe/bpf/*.bpf.o

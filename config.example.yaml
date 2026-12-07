@@ -1,5 +1,8 @@
 # One process per gateway that exports CephFS over knfsd.
 #
+# The RPM installs this file as /etc/cephfs-tiering/config.yaml.
+# Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
+#
 # Probe events land in a NATS JetStream KV. With 3 or more peers the bucket
 # is replicated 3 ways; fewer peers run a single replica.
 #
@@ -22,7 +25,7 @@ hold_dir: /mnt/cephfs/.tiering/hold
 # auto tries the eBPF object and falls back to fanotify.
 # ebpf | fanotify | none
 probe: auto
-probe_object: /usr/local/lib/cephfs-tiering/probe.bpf.o
+probe_object: /usr/libexec/cephfs-tiering/probe.bpf.o
 
 # false: only files this process saw created. true: also rewrites.
 include_rewrites: false

@@ -1,0 +1,74 @@
+name: RPM
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: rpm-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    name: RPM (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container: rockylinux:9
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Install build tools
+        run: |
+          dnf install -y git make clang bpftool libbpf-devel rpm-build \
+            systemd-rpm-macros tar gzip redhat-rpm-config curl ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: make test
+
+      - name: Build RPM
+        run: packaging/build-rpm.sh
+        env:
+          # Tags vX.Y.Z become the package version. Other commits stay 0.1.0
+          # with a release of 0.git<sha>.
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cephfs-tiering-rpm-${{ matrix.arch }}
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  release:
+    name: Attach RPMs to the release
+    needs: rpm
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cephfs-tiering-rpm-*
+          merge-multiple: true
+          path: rpms
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: rpms/*.rpm

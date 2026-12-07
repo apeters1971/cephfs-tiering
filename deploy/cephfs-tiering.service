@@ -5,7 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
+ExecStart=/usr/bin/cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
+StateDirectory=cephfs-tiering
 Restart=on-failure
 RestartSec=2
 # Root is required for fanotify or eBPF, the immutable flag, and CephFS layout xattrs.

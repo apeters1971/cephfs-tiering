@@ -13,7 +13,7 @@ ifeq ($(UNAME),arm64)
 BPF_ARCH := arm64
 endif
 
-.PHONY: test build bpf
+.PHONY: test build bpf rpm
 
 test:
 	$(GO) test ./...
@@ -34,3 +34,7 @@ bpf:
 		-Iinternal/probe/bpf \
 		-c internal/probe/bpf/probe.c -o internal/probe/bpf/probe.bpf.o
 	@echo "wrote internal/probe/bpf/probe.bpf.o"
+
+# Build an RPM. Linux only: needs rpmbuild, clang, bpftool, and kernel BTF.
+rpm:
+	packaging/build-rpm.sh

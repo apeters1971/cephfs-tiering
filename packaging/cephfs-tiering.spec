@@ -1,0 +1,68 @@
+# Go 1.27 or newer must be on PATH. Enterprise Linux does not ship it.
+# The eBPF object is GPL-2.0-only: the kernel requires that license for the
+# helpers this probe calls. Userspace is shipped in the same package.
+%{!?pkgversion:%global pkgversion 0.1.0}
+%{!?pkgrelease:%global pkgrelease 1}
+%{!?_build_path:%global _build_path /usr/bin:/bin}
+
+Name:           cephfs-tiering
+Version:        %{pkgversion}
+Release:        %{pkgrelease}%{?dist}
+Summary:        Demote closed CephFS files from a hot pool to a cold pool
+
+License:        GPL-2.0-only
+URL:            https://github.com/apeters1971/cephfs-tiering
+Source0:        %{name}-%{version}.tar.gz
+
+ExclusiveArch:  x86_64 aarch64
+BuildRequires:  make
+BuildRequires:  clang
+BuildRequires:  bpftool
+BuildRequires:  libbpf-devel
+BuildRequires:  systemd-rpm-macros
+
+Requires:       systemd
+
+%description
+cephfs-tiering runs on gateways that export CephFS over knfsd. An eBPF
+probe records files as they are created and closed. The agent copies each
+file onto the cold pool and renames it into place, keeping a hardlink so a
+write that lands in the gap can be restored.
+
+%prep
+%setup -q
+
+%build
+export PATH="%{_build_path}"
+export CGO_ENABLED=0
+export GOFLAGS=-mod=readonly
+make build
+make bpf
+
+%install
+install -D -m 0755 bin/cephfs-tiering %{buildroot}%{_bindir}/cephfs-tiering
+install -D -m 0644 internal/probe/bpf/probe.bpf.o %{buildroot}%{_libexecdir}/cephfs-tiering/probe.bpf.o
+install -D -m 0644 deploy/cephfs-tiering.service %{buildroot}%{_unitdir}/cephfs-tiering.service
+install -D -m 0644 config.example.yaml %{buildroot}%{_sysconfdir}/cephfs-tiering/config.yaml
+
+%post
+%systemd_post cephfs-tiering.service
+
+%preun
+%systemd_preun cephfs-tiering.service
+
+%postun
+%systemd_postun_with_restart cephfs-tiering.service
+
+%files
+%doc README.md
+%{_bindir}/cephfs-tiering
+%dir %{_libexecdir}/cephfs-tiering
+%{_libexecdir}/cephfs-tiering/probe.bpf.o
+%{_unitdir}/cephfs-tiering.service
+%dir %{_sysconfdir}/cephfs-tiering
+%config(noreplace) %{_sysconfdir}/cephfs-tiering/config.yaml
+
+%changelog
+* Mon Dec 07 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.0-1
+- Package the gateway agent, the eBPF probe, and the systemd service.

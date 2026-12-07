@@ -133,15 +133,38 @@ go test ./...
 go build -o bin/cephfs-tiering ./cmd/cephfs-tiering
 ```
 
-The eBPF object is built on the gateway. That machine needs `clang`, `bpftool`, libbpf headers, and `/sys/kernel/btf/vmlinux`. `x86_64` and `aarch64` are the supported architectures.
+The eBPF object is built on Linux. That machine needs `clang`, `bpftool`, libbpf headers, and `/sys/kernel/btf/vmlinux`. `x86_64` and `aarch64` are the supported architectures.
 
 ```
 make bpf
-install -D internal/probe/bpf/probe.bpf.o /usr/local/lib/cephfs-tiering/probe.bpf.o
-install -D bin/cephfs-tiering /usr/local/bin/cephfs-tiering
 ```
 
-`deploy/cephfs-tiering.service` runs the binary as root. Root covers the probe, the immutable ioctl, and the Ceph layout xattrs. The same operations need `CAP_SYS_ADMIN`, `CAP_BPF`, `CAP_PERFMON`, `CAP_LINUX_IMMUTABLE`, `CAP_FOWNER`, and `CAP_DAC_OVERRIDE` if the unit is later run as a non-root user.
+## RPM
+
+The GitHub workflow `.github/workflows/rpm.yml` builds an EL9 RPM on each push to `main`, on tags `v*`, and on pull requests. It compiles the agent and the eBPF object inside Rocky Linux 9, for `x86_64` and `aarch64`, and uploads the packages as artifacts. A tag also attaches them to the GitHub release.
+
+On a Linux host with `rpmbuild`, `clang`, `bpftool`, Go 1.27, and kernel BTF:
+
+```
+make rpm
+```
+
+The RPM installs:
+
+| Path | What |
+| --- | --- |
+| `/usr/bin/cephfs-tiering` | agent |
+| `/usr/libexec/cephfs-tiering/probe.bpf.o` | eBPF probe |
+| `/usr/lib/systemd/system/cephfs-tiering.service` | systemd unit |
+| `/etc/cephfs-tiering/config.yaml` | config, not replaced on upgrade |
+
+The package reloads systemd and does not enable the service. The shipped config is the example: edit it, then start the agent.
+
+```
+systemctl enable --now cephfs-tiering
+```
+
+The unit runs as root. Root covers the probe, the immutable ioctl, and the Ceph layout xattrs. The same operations need `CAP_SYS_ADMIN`, `CAP_BPF`, `CAP_PERFMON`, `CAP_LINUX_IMMUTABLE`, `CAP_FOWNER`, and `CAP_DAC_OVERRIDE` if the unit is later run as a non-root user.
 
 ```
 cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
