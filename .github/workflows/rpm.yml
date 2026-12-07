@@ -33,8 +33,10 @@ jobs:
           # libbpf-devel is in CRB, which Rocky Linux 9 leaves disabled.
           dnf install -y dnf-plugins-core
           dnf config-manager --set-enabled crb
+          # curl-minimal is already installed and provides /usr/bin/curl.
+          # The curl package conflicts with it, so it is not requested here.
           dnf install -y git make clang bpftool libbpf-devel rpm-build \
-            systemd-rpm-macros tar gzip redhat-rpm-config curl ca-certificates
+            systemd-rpm-macros tar gzip redhat-rpm-config ca-certificates
 
       - uses: actions/checkout@v4
 
