@@ -2,7 +2,29 @@
 
 `cephfs-tiering` runs on the gateway nodes that export a CephFS filesystem over knfsd. It moves files between the hot pool and the cold pool. One process handles one mount. NFS client I/O shows up in that process because knfsd enters the local VFS. The online policy only demotes. The offline walk demotes too, and with `policy.offline.reconcile` it also promotes a file whose pool disagrees with that policy. An operator can move one file either way with `migrate`.
 
-Two paths select files. Both write the same record into a shared key-value store, and the same copier publishes the cold object with a rename that can be rolled back if a write lands in the gap.
+Two paths select files for the disk pools. Both write the same record into a shared key-value store, and the same copier publishes the object with a rename that can be rolled back if a write lands in the gap. A third path copies a file to tape and seals the inode.
+
+## Tiers
+
+A new file is created on the performance pool. It moves to capacity while it is still a normal file, and to archive only through the tape path. Recall writes the bytes back and restores the saved owner, mode, and ACL.
+
+```mermaid
+flowchart TB
+  nfs["New file on the gateway<br/>NFS create, then close"] --> perf
+
+  perf["Performance · hot<br/>NVMe · hot_pool"]
+  cap["Capacity · warm<br/>disk · cold_pool"]
+  arch["Archive · cold<br/>tape · XRootD"]
+
+  perf -->|"Demote<br/>close probe · offline scan · fullness<br/>enqueue · migrate -to capacity"| cap
+  cap -->|"Promote<br/>offline reconcile<br/>migrate -to performance"| perf
+  perf -->|"Archive<br/>user.cephfs.tier.archive<br/>policy.archive · migrate -to archive"| arch
+  cap -->|"Archive<br/>user.cephfs.tier.archive<br/>policy.archive · migrate -to archive"| arch
+  arch -->|"Recall<br/>user.cephfs.tier.recall=performance<br/>migrate -to performance"| perf
+  arch -->|"Recall<br/>user.cephfs.tier.recall=capacity<br/>migrate -to capacity"| cap
+```
+
+The online close path only demotes. Fullness only demotes. Reconcile is what moves a file from capacity back to performance when the offline policy says it belongs there. An archived file is owned by `archive.uid`:`archive.gid` with mode `000` and no ACL, so clients get `EACCES` until a recall.
 
 **Online.** The probe watches `open` and `close` on the mount. When the last close of a file this process saw created arrives, the realtime policy decides whether to queue it. A file is queued when it is at least `min_size`, at least `policy.realtime.min_bytes`, and its extension is allowed. Extensions on `policy.hot_extensions` stay hot. `policy.cold_extensions`, when set, is the only set of extensions that may move. This path is driven by client activity: a close is the trigger, and a file that is never closed on this gateway is never seen here.
 
