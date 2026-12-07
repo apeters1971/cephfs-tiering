@@ -6,9 +6,9 @@ Two paths select files for the disk pools. Both write the same record into a sha
 
 ## Gateways
 
-About four NFS clients sit above eight gateways. Each gateway has a 100GE link, mounts the CephFS filesystems, and runs `cephfs-tiering`. Those mounts reach five CephFS filesystems on one RADOS store.
+NFS clients on the order of 10 000, 20 000, 30 000 sit above eight gateways. Each gateway has a 100GE link, mounts the CephFS filesystems, and runs `cephfs-tiering`. Those mounts reach five CephFS filesystems. Under them, one RADOS store keeps the hot tier on NVMe and the warm tier on HDD. CTA, reached over XRootD, is the cold tape tier below that store.
 
-![O(4) NFS clients above eight 100GE gateways. Each gateway mounts CephFS and runs cephfs-tiering. Below them, five CephFS filesystems share one RADOS store.](docs/gateways.png)
+![NFS clients at O(4), about 10k to 30k, above eight 100GE gateways running cephfs-tiering. Five CephFS filesystems sit on a RADOS store with an NVMe hot layer and an HDD warm layer. CTA XRootD tape is the cold tier underneath.](docs/gateways.png)
 
 ## Tiers
 
