@@ -1,0 +1,266 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"cephfs-tiering/internal/backup"
+	"cephfs-tiering/internal/store"
+)
+
+const backupRetry = 15 * time.Minute
+
+func (a *Agent) backupLoop(ctx context.Context) {
+	// Membership has to exist before a tree can be pinned to a live gateway.
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			a.backupPass(ctx)
+		case <-tick.C:
+			a.backupPass(ctx)
+		}
+	}
+}
+
+func (a *Agent) backupPass(ctx context.Context) {
+	if !a.backupBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.backupBusy.Store(false)
+	a.refreshRate(ctx)
+	trees, err := backup.Trees(a.fs, a.cfg.Mount, a.cfg.Backup.Level)
+	if err != nil {
+		a.log.Error("backup list", "err", err)
+		return
+	}
+	slots := a.cfg.Backup.MaxTasks
+	if slots < 1 {
+		slots = 1
+	}
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < slots; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for tree := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				a.backupTree(ctx, tree)
+			}
+		}()
+	}
+	for _, tree := range trees {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return
+		case jobs <- tree:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+func (a *Agent) backupTree(ctx context.Context, tree string) {
+	rel, err := backup.Rel(a.cfg.Mount, tree)
+	if err != nil {
+		a.log.Error("backup path", "path", tree, "err", err)
+		return
+	}
+	key := backup.Key(rel)
+	st, rev, ok := a.claimTree(ctx, key, tree, rel)
+	if !ok {
+		return
+	}
+	run := a.backupRun
+	if run == nil {
+		run = backup.Command{}
+	}
+	req := backup.Request{
+		Bin: a.cfg.Backup.Bin, MergeBin: a.cfg.Backup.MergeBin,
+		Source: tree, Prefix: filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel)),
+		Zip: backup.TreeZip(a.cfg.Backup.ZipPrefix, rel), MinSize: a.cfg.Backup.MinSize,
+		Ratio: a.cfg.Backup.FullRatio, Now: time.Now(),
+	}
+	interval := a.cfg.Backup.Interval.D()
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	var mu sync.Mutex
+	refreshCtx, stopRefresh := context.WithCancel(ctx)
+	defer stopRefresh()
+	go a.keepBackup(refreshCtx, &mu, key, &st, &rev)
+
+	for {
+		mu.Lock()
+		pending := st.PendingMerge
+		snapshot := st
+		mu.Unlock()
+		var drop []string
+		snapshot, drop, err = backup.Execute(ctx, run, snapshot, req)
+		if err != nil {
+			a.log.Error("backup", "path", rel, "err", err)
+			stopRefresh()
+			mu.Lock()
+			st.BusyUntil = 0
+			st.NextRun = time.Now().Add(backupRetry).UnixNano()
+			err = a.putTree(ctx, key, st, &rev)
+			mu.Unlock()
+			if err != nil {
+				a.log.Error("backup state", "path", rel, "err", err)
+			}
+			return
+		}
+		mu.Lock()
+		st = snapshot
+		st.Owner = a.id
+		st.Path = tree
+		if st.PendingMerge && !pending {
+			st.BusyUntil = time.Now().Add(2 * time.Minute).UnixNano()
+			st.NextRun = 0
+			err = a.putTree(ctx, key, st, &rev)
+			mu.Unlock()
+			if err != nil {
+				a.log.Error("backup state", "path", rel, "err", err)
+				return
+			}
+			continue
+		}
+		stopRefresh()
+		st.BusyUntil = 0
+		st.NextRun = time.Now().Add(interval).UnixNano()
+		err = a.putTree(ctx, key, st, &rev)
+		mu.Unlock()
+		if err != nil {
+			a.log.Error("backup state", "path", rel, "err", err)
+			return
+		}
+		for _, name := range drop {
+			if unsafeArchive(name) {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(req.Prefix, name)); err != nil {
+				a.log.Warn("backup cleanup", "path", rel, "archive", name, "err", err)
+			}
+		}
+		a.log.Info("backup", "path", rel, "base", st.Base, "incremental", st.Incr)
+		return
+	}
+}
+
+func unsafeArchive(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return true
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] == '/' || name[i] == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64) {
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			mu.Lock()
+			if ctx.Err() != nil {
+				mu.Unlock()
+				return
+			}
+			st.BusyUntil = time.Now().Add(2 * time.Minute).UnixNano()
+			err := a.putTree(ctx, key, *st, rev)
+			mu.Unlock()
+			if err != nil && ctx.Err() == nil {
+				a.log.Warn("backup lease", "err", err)
+			}
+		}
+	}
+}
+
+func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.State, uint64, bool) {
+	raw, rev, err := a.store.Get(ctx, key)
+	var st backup.State
+	if errors.Is(err, store.ErrNotFound) {
+		rev = 0
+	} else if err != nil {
+		a.log.Error("backup load", "path", rel, "err", err)
+		return backup.State{}, 0, false
+	} else if err := json.Unmarshal(raw, &st); err != nil {
+		a.log.Error("backup load", "path", rel, "err", err)
+		return backup.State{}, 0, false
+	}
+	live := a.liveIDs()
+	if len(live) == 0 {
+		live = []string{a.id}
+	}
+	if backup.Assignee(rel, live, st.Owner) != a.id {
+		return backup.State{}, 0, false
+	}
+	if st.Owner != "" && st.Owner != a.id {
+		// The SquashFS image lives on the previous gateway's disk.
+		st = backup.State{Path: tree}
+	}
+	now := time.Now()
+	if st.BusyUntil > now.UnixNano() {
+		return backup.State{}, 0, false
+	}
+	if !backup.Due(st, now) {
+		return backup.State{}, 0, false
+	}
+	st.Owner = a.id
+	st.Path = tree
+	st.BusyUntil = now.Add(2 * time.Minute).UnixNano()
+	if err := a.putTreeNew(ctx, key, st, &rev); err != nil {
+		return backup.State{}, 0, false
+	}
+	return st, rev, true
+}
+
+func (a *Agent) putTreeNew(ctx context.Context, key string, st backup.State, rev *uint64) error {
+	buf, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if *rev == 0 {
+		nrev, err := a.store.Create(ctx, key, buf)
+		if err != nil {
+			return err
+		}
+		*rev = nrev
+		return nil
+	}
+	return a.putTree(ctx, key, st, rev)
+}
+
+func (a *Agent) putTree(ctx context.Context, key string, st backup.State, rev *uint64) error {
+	buf, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	nrev, err := a.store.CAS(ctx, key, buf, *rev)
+	if err != nil {
+		return err
+	}
+	*rev = nrev
+	return nil
+}

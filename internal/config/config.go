@@ -15,6 +15,24 @@ import (
 	"cephfs-tiering/internal/policy"
 )
 
+// BackupConfig runs hpack once per directory at Level under the mount.
+// SquashFS images stay in ArchiveDir on the gateway. ZIP volumes go to
+// ZipPrefix on CTA. Incrementals reference the current full. FullRatio is
+// the fraction of that full's uncompressed bytes above which hmerge builds
+// a new full. 0.5 means half.
+type BackupConfig struct {
+	Enabled    bool     `yaml:"enabled"`
+	Level      int      `yaml:"level"`
+	Interval   Duration `yaml:"interval"`
+	FullRatio  float64  `yaml:"full_ratio"`
+	MaxTasks   int      `yaml:"max_tasks"`
+	Bin        string   `yaml:"bin"`
+	MergeBin   string   `yaml:"merge_bin"`
+	ArchiveDir string   `yaml:"archive_dir"`
+	ZipPrefix  string   `yaml:"zip_prefix"`
+	MinSize    int64    `yaml:"min_size"`
+}
+
 type Duration time.Duration
 
 func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
@@ -146,6 +164,7 @@ type Config struct {
 	Global          GlobalConfig  `yaml:"global"`
 	Policy          PolicyConfig  `yaml:"policy"`
 	Archive         ArchiveConfig `yaml:"archive"`
+	Backup          BackupConfig  `yaml:"backup"`
 	NATS            NATSConfig    `yaml:"nats"`
 }
 
@@ -213,6 +232,33 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Archive.Bin == "" {
 		c.Archive.Bin = "xrdcp"
+	}
+	if c.Backup.Bin == "" {
+		c.Backup.Bin = "hpack"
+	}
+	if c.Backup.MergeBin == "" {
+		c.Backup.MergeBin = "hmerge"
+	}
+	if c.Backup.ArchiveDir == "" {
+		c.Backup.ArchiveDir = "/var/lib/cephfs-tiering/backup"
+	}
+	if !c.Backup.Enabled {
+		return
+	}
+	if c.Backup.Level == 0 {
+		c.Backup.Level = 4
+	}
+	if c.Backup.Interval == 0 {
+		c.Backup.Interval = Duration(24 * time.Hour)
+	}
+	if c.Backup.FullRatio == 0 {
+		c.Backup.FullRatio = 0.5
+	}
+	if c.Backup.MaxTasks == 0 {
+		c.Backup.MaxTasks = 1
+	}
+	if c.Backup.MinSize == 0 {
+		c.Backup.MinSize = 1 << 20
 	}
 }
 
@@ -324,6 +370,29 @@ func (c Config) Validate() error {
 	}
 	if c.Archive.Endpoint != "" && c.Archive.UID == 0 && c.Archive.GID == 0 {
 		return fmt.Errorf("archive.uid and archive.gid must name the ontape account")
+	}
+	if c.Backup.Enabled {
+		if c.Backup.Level < 1 {
+			return fmt.Errorf("backup.level must be at least 1")
+		}
+		if c.Backup.Interval <= 0 {
+			return fmt.Errorf("backup.interval must be > 0")
+		}
+		if c.Backup.FullRatio <= 0 || c.Backup.FullRatio > 1 {
+			return fmt.Errorf("backup.full_ratio must be in (0, 1]")
+		}
+		if c.Backup.MaxTasks < 1 {
+			return fmt.Errorf("backup.max_tasks must be at least 1")
+		}
+		if c.Backup.MinSize < 0 {
+			return fmt.Errorf("backup.min_size must be >= 0")
+		}
+		if c.Backup.ArchiveDir == "" || under(c.Mount, c.Backup.ArchiveDir) {
+			return fmt.Errorf("backup.archive_dir must be a local directory outside the mount")
+		}
+		if !strings.Contains(c.Backup.ZipPrefix, "://") {
+			return fmt.Errorf("backup.zip_prefix must be an XRootD URL")
+		}
 	}
 	return nil
 }

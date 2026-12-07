@@ -20,6 +20,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"cephfs-tiering/internal/archive"
+	"cephfs-tiering/internal/backup"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/membership"
@@ -56,6 +57,8 @@ type Agent struct {
 
 	active        atomic.Int32
 	archiveActive atomic.Int32
+	backupRun     backup.Runner
+	backupBusy    atomic.Bool
 	tape          archive.Client
 	wg            sync.WaitGroup
 	lastBps       int64
@@ -82,6 +85,9 @@ func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats
 	}
 	if cfg.Archive.Endpoint != "" {
 		ag.tape = archive.Xrdcp{Bin: cfg.Archive.Bin}
+	}
+	if cfg.Backup.Enabled {
+		ag.backupRun = backup.Command{}
 	}
 	return ag
 }
@@ -110,6 +116,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		go func() {
 			defer a.wg.Done()
 			a.offlineLoop(ctx)
+		}()
+	}
+	if a.cfg.Backup.Enabled {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.backupLoop(ctx)
 		}()
 	}
 	a.wg.Add(1)

@@ -80,6 +80,21 @@ archive:
   global_tasks: 4
   bin: xrdcp
 
+# One hpack archive per directory at this depth under the mount.
+# Level 4 is /cern/home/a/<user> when mount is the filesystem root.
+# Images stay on this gateway. ZIP volumes go to CTA.
+backup:
+  enabled: false
+  level: 4
+  interval: 24h
+  full_ratio: 0.5
+  max_tasks: 1
+  bin: hpack
+  merge_bin: hmerge
+  archive_dir: /var/lib/cephfs-tiering/backup
+  zip_prefix: root://xrootd.example:1094//tape/hpack
+  min_size: 1048576
+
 min_idle: 30s
 stable_window: 2s
 lock_ttl: 30s

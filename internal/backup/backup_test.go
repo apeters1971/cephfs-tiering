@@ -1,0 +1,179 @@
+package backup
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"cephfs-tiering/internal/fsys"
+)
+
+func TestTreesStopAtTheUsernameLevel(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{
+		"/mnt", "/mnt/cern", "/mnt/cern/home",
+		"/mnt/cern/home/a", "/mnt/cern/home/a/alice", "/mnt/cern/home/a/ann",
+		"/mnt/cern/home/b", "/mnt/cern/home/b/bob",
+		"/mnt/.tiering", "/mnt/.tiering/tmp",
+	} {
+		fs.Mkdir(dir)
+	}
+	fs.Seed("/mnt/cern/home/a/alice/file", 1, 3, []byte("x"))
+	fs.Seed("/mnt/cern/home/note", 1, 4, []byte("x"))
+
+	got, err := Trees(fs, "/mnt", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"/mnt/cern/home/a/alice",
+		"/mnt/cern/home/a/ann",
+		"/mnt/cern/home/b/bob",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("trees %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("trees %v", got)
+		}
+	}
+}
+
+func TestAssigneeStaysWithTheLiveOwner(t *testing.T) {
+	live := []string{"gw-2", "gw-1"}
+	rel := "cern/home/a/alice"
+	first := Assignee(rel, live, "")
+	if first != "gw-1" && first != "gw-2" {
+		t.Fatal(first)
+	}
+	if Assignee(rel, live, first) != first {
+		t.Fatal("sticky owner moved")
+	}
+	other := "gw-1"
+	if first == "gw-1" {
+		other = "gw-2"
+	}
+	if Assignee(rel, []string{other}, first) != other {
+		t.Fatal("dead owner should release the tree")
+	}
+	if Assignee(rel, live, "") != first {
+		t.Fatal("hash is not stable")
+	}
+}
+
+func TestNeedsMergeUsesTheFullAsTheBase(t *testing.T) {
+	if NeedsMerge(50, 100, 0.5) {
+		t.Fatal("half the full is not over the ratio")
+	}
+	if !NeedsMerge(51, 100, 0.5) {
+		t.Fatal("just over half should merge")
+	}
+	if NeedsMerge(10, 0, 0.5) {
+		t.Fatal("empty full has no ratio")
+	}
+}
+
+func TestExecuteFullThenIncrementalThenMerge(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	req := Request{
+		Bin: "hpack", MergeBin: "hmerge",
+		Source: "/mnt/cern/home/a/alice", Prefix: dir,
+		Zip:     "root://eos:1094//tape/hpack/cern/home/a/alice",
+		MinSize: 1 << 20, Ratio: 0.5, Now: now,
+	}
+	run := &script{bytes: map[string]int64{}}
+	st, drop, err := Execute(context.Background(), run, State{}, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Base != "full-2026-12-07_12-00-00" || st.PendingMerge || len(drop) != 0 {
+		t.Fatalf("full %+v drop %v", st, drop)
+	}
+	if run.argv[0][0] != "hpack" || !contains(run.argv[0], "--zip-prefix="+req.Zip) || !contains(run.argv[0], "--min-size=1048576") {
+		t.Fatalf("full argv %v", run.argv[0])
+	}
+	run.bytes["incr-2026-12-07_12-00-00"] = 40
+	st.BaseBytes = 100
+	st, drop, err = Execute(context.Background(), run, st, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Incr != "incr-2026-12-07_12-00-00" || st.PendingMerge || st.Base != "full-2026-12-07_12-00-00" {
+		t.Fatalf("small incr %+v", st)
+	}
+	if !contains(run.argv[1], "--ref") || !contains(run.argv[1], "full-2026-12-07_12-00-00") {
+		t.Fatalf("incr argv %v", run.argv[1])
+	}
+
+	run.bytes["incr-2026-12-07_12-00-00"] = 80
+	st.Incr = ""
+	st, drop, err = Execute(context.Background(), run, st, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.PendingMerge || len(drop) != 0 {
+		t.Fatalf("pending %+v drop %v", st, drop)
+	}
+	run.bytes["merge-2026-12-07_12-00-00"] = 180
+	st, drop, err = Execute(context.Background(), run, st, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Base != "merge-2026-12-07_12-00-00" || st.Incr != "" || st.PendingMerge || st.BaseBytes != 180 {
+		t.Fatalf("merged %+v", st)
+	}
+	if len(drop) != 2 || drop[0] != "full-2026-12-07_12-00-00" || drop[1] != "incr-2026-12-07_12-00-00" {
+		t.Fatalf("drop %v", drop)
+	}
+	if run.argv[len(run.argv)-1][0] != "hmerge" || !contains(run.argv[len(run.argv)-1], "--zip-prefix="+req.Zip) {
+		t.Fatalf("merge argv %v", run.argv[len(run.argv)-1])
+	}
+}
+
+func TestTreeZipKeepsTheUserPrefix(t *testing.T) {
+	got := TreeZip("root://eos:1094//tape/hpack/", "cern/home/a/alice")
+	want := "root://eos:1094//tape/hpack/cern/home/a/alice"
+	if got != want {
+		t.Fatal(got)
+	}
+}
+
+type script struct {
+	argv  [][]string
+	bytes map[string]int64
+}
+
+func (s *script) Run(_ context.Context, argv []string) error {
+	s.argv = append(s.argv, append([]string(nil), argv...))
+	name, dir := archiveOf(argv)
+	if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+		return err
+	}
+	n := s.bytes[name]
+	if n == 0 {
+		n = 100
+	}
+	body := []byte(`{"sizes":{"uncompressed_bytes":` + strconv.FormatInt(n, 10) + `}}`)
+	return os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644)
+}
+
+func archiveOf(argv []string) (name, dir string) {
+	if argv[0] == "hmerge" {
+		return argv[6], argv[5]
+	}
+	return argv[3], argv[2]
+}
+
+func contains(argv []string, want string) bool {
+	for _, a := range argv {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}

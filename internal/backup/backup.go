@@ -1,0 +1,276 @@
+// Package backup schedules one HPACK archive per directory at a configured
+// depth. The SquashFS image stays on local disk. ZIP volumes go to CTA
+// through an XRootD prefix. Incrementals always reference the current full
+// archive. When an incremental's uncompressed bytes exceed the configured
+// fraction of that full, hmerge replaces it with a new full.
+package backup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"cephfs-tiering/internal/fsys"
+)
+
+// State is the KV record for one backup tree. The owner is sticky while that
+// gateway is live, because the SquashFS image is on its local disk.
+type State struct {
+	Path         string `json:"path"`
+	Owner        string `json:"owner"`
+	BusyUntil    int64  `json:"busy_until,omitempty"`
+	Base         string `json:"base,omitempty"`
+	BaseBytes    int64  `json:"base_bytes,omitempty"`
+	Incr         string `json:"incr,omitempty"`
+	PendingMerge bool   `json:"pending_merge,omitempty"`
+	NextRun      int64  `json:"next_run,omitempty"`
+}
+
+// Key is the KV name for a tree's relative path.
+func Key(rel string) string {
+	sum := sha256.Sum256([]byte(filepath.ToSlash(filepath.Clean(rel))))
+	return "bk." + hex.EncodeToString(sum[:])
+}
+
+// Trees lists directories exactly level components below mount.
+// A level of 4 on a mount that holds cern/home/a/<user> is one tree per user.
+// <mount>/.tiering is skipped.
+func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
+	if level < 1 {
+		return nil, fmt.Errorf("backup level %d is below 1", level)
+	}
+	mount = filepath.Clean(mount)
+	var out []string
+	var walk func(dir string, depth int) error
+	walk = func(dir string, depth int) error {
+		if depth == level {
+			out = append(out, dir)
+			return nil
+		}
+		names, err := fs.ListDir(dir)
+		if err != nil {
+			return err
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if name == ".tiering" {
+				continue
+			}
+			next := filepath.Join(dir, name)
+			info, err := fs.Stat(next)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode.IsDir() {
+				continue
+			}
+			if err := walk(next, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(mount, 0); err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// Assignee is the gateway that should run this tree. A live sticky owner
+// keeps it. Otherwise the relative path is hashed across the sorted live ids.
+func Assignee(rel string, live []string, sticky string) string {
+	ids := append([]string(nil), live...)
+	sort.Strings(ids)
+	for _, id := range ids {
+		if id == sticky {
+			return sticky
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(filepath.ToSlash(filepath.Clean(rel))))
+	return ids[h.Sum64()%uint64(len(ids))]
+}
+
+// Due reports that this tree should run now. NextRun is zero until the first
+// attempt, and a failed attempt sets it a few minutes ahead. A merge that
+// still has to run keeps NextRun at zero so the next pass resumes it.
+func Due(st State, now time.Time) bool {
+	return st.NextRun <= now.UnixNano()
+}
+
+// NeedsMerge reports that the incremental payload is larger than ratio times
+// the full it was based on. Ratio is a fraction, so 0.5 means half the full.
+func NeedsMerge(incrBytes, baseBytes int64, ratio float64) bool {
+	if ratio <= 0 || baseBytes <= 0 || incrBytes <= 0 {
+		return false
+	}
+	return float64(incrBytes) > ratio*float64(baseBytes)
+}
+
+// Rel is the tree path relative to mount, with slashes.
+func Rel(mount, tree string) (string, error) {
+	rel, err := filepath.Rel(filepath.Clean(mount), filepath.Clean(tree))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s is outside %s", tree, mount)
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// TreeZip appends the relative tree to the CTA prefix so each user has a
+// distinct ZIP location. root://host//tape/hpack and cern/home/a/alice become
+// root://host//tape/hpack/cern/home/a/alice.
+func TreeZip(root, rel string) string {
+	root = strings.TrimRight(root, "/")
+	rel = strings.Trim(filepath.ToSlash(rel), "/")
+	if rel == "" || rel == "." {
+		return root
+	}
+	return root + "/" + rel
+}
+
+// ArchiveName is the HPACK archive directory name. The kind prefix keeps a
+// full, an incremental, and a merge from colliding in the same second.
+func ArchiveName(kind string, now time.Time) string {
+	return kind + "-" + now.UTC().Format("2006-01-02_15-04-05")
+}
+
+// Request is one tree's HPACK invocation.
+type Request struct {
+	Bin      string
+	MergeBin string
+	Source   string
+	Prefix   string
+	Zip      string
+	MinSize  int64
+	Ratio    float64
+	Now      time.Time
+}
+
+// Runner starts hpack or hmerge. Argv[0] is the binary.
+type Runner interface {
+	Run(ctx context.Context, argv []string) error
+}
+
+// Execute runs the next full, incremental, or merge for st and returns the
+// updated record plus local archive names that are no longer referenced.
+// The caller persists the record before deleting those directories.
+func Execute(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
+	if err := os.MkdirAll(req.Prefix, 0o755); err != nil {
+		return st, nil, err
+	}
+	switch {
+	case st.PendingMerge && st.Base != "" && st.Incr != "":
+		return merge(ctx, run, st, req)
+	case st.Base == "":
+		return full(ctx, run, st, req)
+	default:
+		return incremental(ctx, run, st, req)
+	}
+}
+
+func full(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
+	name := ArchiveName("full", req.Now)
+	if err := run.Run(ctx, hpack(req, name, "")); err != nil {
+		return st, nil, err
+	}
+	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	if err != nil {
+		return st, nil, err
+	}
+	st.Base = name
+	st.BaseBytes = n
+	st.Incr = ""
+	st.PendingMerge = false
+	return st, nil, nil
+}
+
+func incremental(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
+	name := ArchiveName("incr", req.Now)
+	if err := run.Run(ctx, hpack(req, name, st.Base)); err != nil {
+		return st, nil, err
+	}
+	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	if err != nil {
+		return st, nil, err
+	}
+	prev := st.Incr
+	st.Incr = name
+	if NeedsMerge(n, st.BaseBytes, req.Ratio) {
+		st.PendingMerge = true
+		return st, nil, nil
+	}
+	var drop []string
+	if prev != "" && prev != name {
+		drop = []string{prev}
+	}
+	return st, drop, nil
+}
+
+func merge(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
+	name := ArchiveName("merge", req.Now)
+	if err := run.Run(ctx, hmerge(req, st.Base, st.Incr, name)); err != nil {
+		return st, nil, err
+	}
+	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	if err != nil {
+		return st, nil, err
+	}
+	drop := []string{st.Base, st.Incr}
+	st.Base = name
+	st.BaseBytes = n
+	st.Incr = ""
+	st.PendingMerge = false
+	return st, drop, nil
+}
+
+func hpack(req Request, name, ref string) []string {
+	argv := []string{req.Bin, req.Source, req.Prefix, name, "-f", "-j", "--zip-prefix=" + req.Zip}
+	if req.MinSize > 0 {
+		argv = append(argv, "--min-size="+strconv.FormatInt(req.MinSize, 10))
+	}
+	if ref != "" {
+		argv = append(argv, "--ref", req.Prefix, ref)
+	}
+	return argv
+}
+
+func hmerge(req Request, base, incr, out string) []string {
+	return []string{
+		req.MergeBin, req.Prefix, base, req.Prefix, incr, req.Prefix, out,
+		"-f", "--zip-prefix=" + req.Zip,
+	}
+}
+
+// Uncompressed reads sizes.uncompressed_bytes from an HPACK archive.json.
+func Uncompressed(path string) (int64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var doc struct {
+		Sizes struct {
+			Uncompressed int64 `json:"uncompressed_bytes"`
+		} `json:"sizes"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return 0, fmt.Errorf("%s: %w", path, err)
+	}
+	return doc.Sizes.Uncompressed, nil
+}

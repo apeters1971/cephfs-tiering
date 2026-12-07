@@ -37,6 +37,8 @@ The online close path only demotes. Fullness only demotes. Reconcile is what mov
 
 **Archive.** `archive.endpoint` is an XRootD URL. A file is copied there, under `archive.prefix` plus its path relative to `mount`, when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint. After the upload the inode is owned by `archive.uid`:`archive.gid`, mode `000`, with no POSIX ACL. The previous uid, gid, mode, and ACL are stored in `user.cephfs.tier.*`. NFS and unprivileged CephFS clients then get `EACCES`. Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity, and clears the request. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
 
+**Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under the mount. On a mount of the filesystem root, level 4 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
+
 ## Layout
 
 ```
@@ -44,7 +46,8 @@ cmd/cephfs-tiering          run, status, enqueue
 internal/probe              eBPF and fanotify open/close probes
 internal/cluster            embedded NATS JetStream
 internal/store              KV interface, memory store, NATS store
-internal/agent              claim loop, heartbeats, rate share, offline scan
+internal/agent              claim loop, heartbeats, rate share, offline scan, backup
+internal/backup             per-directory hpack full, incremental, and merge
 internal/policy             extension, size, age, and fullness rules
 internal/scan               CephFS rctime tree walk
 internal/migrate            copy, freeze, rename, rollback, crash recovery
@@ -245,6 +248,23 @@ archive:
   max_tasks: 2
   global_tasks: 4
   bin: xrdcp
+
+# One hpack archive per directory at this depth under the mount.
+# Level 4 is /cern/home/a/<user> when mount is the filesystem root.
+# Images stay on this gateway. ZIP volumes go to CTA. Incrementals
+# reference the current full. full_ratio merges a new full when the
+# incremental is larger than that fraction of the full.
+backup:
+  enabled: false
+  level: 4
+  interval: 24h
+  full_ratio: 0.5
+  max_tasks: 1
+  bin: hpack
+  merge_bin: hmerge
+  archive_dir: /var/lib/cephfs-tiering/backup
+  zip_prefix: root://xrootd.example:1094//tape/hpack
+  min_size: 1048576
 
 # Wait this long after the file was last seen before claiming it.
 min_idle: 30s
