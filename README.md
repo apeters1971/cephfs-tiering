@@ -37,7 +37,7 @@ The online close path only demotes. Fullness only demotes. Reconcile is what mov
 
 **Archive.** `archive.endpoint` is an XRootD URL. A file is copied there, under `archive.prefix` plus its path relative to `mount`, when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint. After the upload the inode is owned by `archive.uid`:`archive.gid`, mode `000`, with no POSIX ACL. The previous uid, gid, mode, and ACL are stored in `user.cephfs.tier.*`. NFS and unprivileged CephFS clients then get `EACCES`. Writing `user.cephfs.tier.recall` as `performance` or `capacity` pulls the bytes back, restores the saved identity, and clears the request. `archive.global_tasks` is split across the live gateways and then clipped by `archive.max_tasks`.
 
-**Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under the mount. On a mount of the filesystem root, level 4 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
+**Backup.** `backup.enabled` runs `hpack` once per directory at `backup.level` under the mount. With `mount` set to `/cern/home`, level 2 is `/cern/home/[a-z]/<username>`. The first run is a full archive. Later runs, every `backup.interval` (default 24h), are incrementals against that full, not against the previous incremental. The SquashFS image, which inlines files below `backup.min_size`, stays in `backup.archive_dir` on the gateway. ZIP volumes go to `backup.zip_prefix` on CTA, with the tree's relative path appended. When an incremental's uncompressed bytes are more than `backup.full_ratio` times the full (default half), `hmerge` writes a new full and that becomes the base. Each tree is pinned in the same KV store to one live gateway, which keeps the local image. A gateway that has died releases its trees, and the gateway that picks one up starts a new full. `backup.max_tasks` is how many of those archives this gateway runs at once. A sealed tape file is an empty inode, so a backup of it stores that empty inode. The bytes are already on CTA.
 
 **Dashboard.** Each gateway serves `https://<gateway>:8443` with the certificate in `dashboard.cert`. The first start creates a self-signed pair. The browser asks for `dashboard.user` and `dashboard.password`, which start as `admin` and `adminsecret`. The tiering counts, the backup totals, and both 24-hour timelines are the shared store, so every gateway's page shows the same cluster. Each gateway writes the migrations and backups it finished into that store, in 15-minute steps. Backup shows how many trees have a full archive, how many are running, and the uncompressed size of the current full and incremental images. Set `dashboard.enabled` to `false` to leave the page off.
 
@@ -179,30 +179,27 @@ One process handles one gateway. `mount` is the tree knfsd exports and hpack wal
 
 `temp_dir` and `hold_dir` apply only when `mounts` is omitted. They must be directories on `mount` and default to `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`. With `mounts`, each CephFS gets `<mount>/.tiering/tmp` and `<mount>/.tiering/hold`; a single temp directory cannot serve all five. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips that tree. The backup image directory gets the same marker at its top level. `node_id` matches `[A-Za-z0-9_-]+`. `nats.cluster_advertise` is `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address. Give every gateway the same `global` numbers. The smallest non-zero value wins. A byte or file rate of `0` means unlimited.
 
-This is a complete file for the first of three gateways. The same text is in `config.example.yaml`.
+This is a complete file for `cern-nfs-stateless-01`. The other seven gateways use the same file with their own `node_id` and `nats.cluster_advertise`. The same text is in `config.example.yaml`.
 
 ```yaml
 # One process per gateway.
 # The RPM installs this file as /etc/cephfs-tiering/config.yaml.
 # Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
 
-node_id: gw-1
+node_id: cern-nfs-stateless-01
 # The tree knfsd exports. hpack walks this path.
-mount: /mnt/cephfs
-# Real CephFS mount points, when mount is a set of letter bind mounts onto
-# them. Each gets its own .tiering directory. Leave this out when mount is
-# the CephFS.
-# mounts:
-#   - /ceph/fs1
-#   - /ceph/fs2
-#   - /ceph/fs3
-#   - /ceph/fs4
-#   - /ceph/fs5
+mount: /cern/home
+# CephFS mount points behind the a-z bind mounts. Each gets .tiering/tmp and
+# .tiering/hold. rename cannot cross from a letter bind onto another mount.
+mounts:
+  - /dhome00
+  - /dhome01
+  - /dhome02
+  - /dhome03
+  - /dhome04
 # Used by `migrate -to hot`. The automatic policies do not read this.
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
-temp_dir: /mnt/cephfs/.tiering/tmp
-hold_dir: /mnt/cephfs/.tiering/hold
 
 # auto tries the eBPF object and falls back to fanotify.
 # ebpf | fanotify | none
@@ -262,13 +259,13 @@ archive:
   bin: xrdcp
 
 # One hpack archive per directory at this depth under the mount.
-# Level 4 is /cern/home/a/<user> when mount is the filesystem root.
+# Level 2 is /cern/home/<letter>/<user>.
 # Images stay on this gateway. ZIP volumes go to CTA. Incrementals
 # reference the current full. full_ratio merges a new full when the
 # incremental is larger than that fraction of the full.
 backup:
   enabled: false
-  level: 4
+  level: 2
   interval: 24h
   full_ratio: 0.5
   max_tasks: 1
@@ -316,13 +313,18 @@ nats:
   port: 4222
   cluster_name: cephfs-tiering
   # host:port the other gateways dial for THIS node's cluster route.
-  cluster_advertise: 10.0.0.1:6222
+  cluster_advertise: cern-nfs-stateless-01.cern.ch:6222
   store_dir: /var/lib/cephfs-tiering/jetstream
   # Every gateway, including this one, on the cluster (route) port.
   peers:
-    - nats://10.0.0.1:6222
-    - nats://10.0.0.2:6222
-    - nats://10.0.0.3:6222
+    - nats://cern-nfs-stateless-01.cern.ch:6222
+    - nats://cern-nfs-stateless-02.cern.ch:6222
+    - nats://cern-nfs-stateless-03.cern.ch:6222
+    - nats://cern-nfs-stateless-04.cern.ch:6222
+    - nats://cern-nfs-stateless-05.cern.ch:6222
+    - nats://cern-nfs-stateless-06.cern.ch:6222
+    - nats://cern-nfs-stateless-07.cern.ch:6222
+    - nats://cern-nfs-stateless-08.cern.ch:6222
 ```
 
 ## Build and run
@@ -370,9 +372,9 @@ The unit runs as root. Root covers the probe, the immutable ioctl, and the Ceph 
 ```
 cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
 cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
-cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to capacity /mnt/cephfs/path
-cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to performance /mnt/cephfs/path
-cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to archive /mnt/cephfs/path
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to capacity /cern/home/a/username/file
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to performance /cern/home/a/username/file
+cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to archive /cern/home/a/username/file
 ```
 
 `run` stops on `SIGINT` and `SIGTERM`. `status` prints live gateways and a count of records in each state. `migrate` queues one regular file under `mount`. `-to capacity` (alias `warm`) demotes it onto `cold_pool`. `-to performance` (alias `hot`) promotes it and requires `hot_pool`. `-to archive` (alias `cold`) copies it to the XRootD endpoint. A file already on tape is pulled back when the target is `performance` or `capacity`. A file that is already claimed is left alone. `enqueue` demotes onto the capacity pool. The same requests can be queued by writing `user.cephfs.tier.archive` or `user.cephfs.tier.recall`; the scan clears them after the move.

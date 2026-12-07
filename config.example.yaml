@@ -1,7 +1,8 @@
 # One process per gateway that exports CephFS over knfsd.
 #
 # The RPM installs this file as /etc/cephfs-tiering/config.yaml.
-# Edit node_id, mount, cold_pool, and nats.peers before enabling the service.
+# This copy is for cern-nfs-stateless-01. The other seven gateways keep the
+# same file and change node_id and nats.cluster_advertise to themselves.
 #
 # Probe events land in a NATS JetStream KV. With 3 or more peers the bucket
 # is replicated 3 ways; fewer peers run a single replica.
@@ -16,24 +17,20 @@
 # non-zero value wins. A gateway that misses heartbeats (about 6s) drops out
 # and its share is given to the ones that remain.
 
-node_id: gw-1
+node_id: cern-nfs-stateless-01
 # The tree knfsd exports. hpack walks this path.
-mount: /mnt/cephfs
-# Real CephFS mount points, when `mount` is only a set of letter bind mounts
-# onto them. Each gets its own .tiering directory. rename cannot move a file
-# from a bind mount onto a different mount point, so the daemon rewrites the
-# path onto the CephFS mount first. Leave this out when `mount` is the CephFS.
-# mounts:
-#   - /ceph/fs1
-#   - /ceph/fs2
-#   - /ceph/fs3
-#   - /ceph/fs4
-#   - /ceph/fs5
+mount: /cern/home
+# CephFS mount points behind the a-z bind mounts. Each gets .tiering/tmp and
+# .tiering/hold. rename cannot cross from a letter bind onto another mount.
+mounts:
+  - /dhome00
+  - /dhome01
+  - /dhome02
+  - /dhome03
+  - /dhome04
 # Used by `migrate -to hot`. The automatic policies do not read this.
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
-temp_dir: /mnt/cephfs/.tiering/tmp
-hold_dir: /mnt/cephfs/.tiering/hold
 
 # auto tries the eBPF object and falls back to fanotify.
 # ebpf | fanotify | none
@@ -92,11 +89,11 @@ archive:
   bin: xrdcp
 
 # One hpack archive per directory at this depth under the mount.
-# Level 4 is /cern/home/a/<user> when mount is the filesystem root.
+# Level 2 is /cern/home/<letter>/<user>.
 # Images stay on this gateway. ZIP volumes go to CTA.
 backup:
   enabled: false
-  level: 4
+  level: 2
   interval: 24h
   full_ratio: 0.5
   max_tasks: 1
@@ -136,10 +133,15 @@ nats:
   port: 4222
   cluster_name: cephfs-tiering
   # host:port the other gateways dial for THIS node's cluster route.
-  cluster_advertise: 10.0.0.1:6222
+  cluster_advertise: cern-nfs-stateless-01.cern.ch:6222
   store_dir: /var/lib/cephfs-tiering/jetstream
   # Every gateway, including this one, on the cluster (route) port.
   peers:
-    - nats://10.0.0.1:6222
-    - nats://10.0.0.2:6222
-    - nats://10.0.0.3:6222
+    - nats://cern-nfs-stateless-01.cern.ch:6222
+    - nats://cern-nfs-stateless-02.cern.ch:6222
+    - nats://cern-nfs-stateless-03.cern.ch:6222
+    - nats://cern-nfs-stateless-04.cern.ch:6222
+    - nats://cern-nfs-stateless-05.cern.ch:6222
+    - nats://cern-nfs-stateless-06.cern.ch:6222
+    - nats://cern-nfs-stateless-07.cern.ch:6222
+    - nats://cern-nfs-stateless-08.cern.ch:6222
