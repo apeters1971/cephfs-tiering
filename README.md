@@ -115,6 +115,24 @@ The eBPF map is keyed by the kernel's `s_dev`, and `stat` reports a differently 
 
 `policy.prefixes` selects subtrees, relative to each CephFS mount. `a/alice` matches `/dhome00/a/alice` and everything under it, and does not match `/dhome00/a/alice2`. `"/"` is the whole mount. An empty list means the same thing, so the rules apply everywhere until a prefix is set. Listing `"/"` together with a narrower prefix still selects the whole mount. A prefix may be at most 256 bytes, which is as much path as the close probe keeps. The offline walk uses the same list. A file outside the selected subtrees stays where it is, and reconcile moves a warm copy of such a file back to the hot pool. Tape keeps its own `policy.archive.prefixes`.
 
+This keeps the size and extension rules and applies them only under two home directories, on every configured CephFS:
+
+```yaml
+policy:
+  prefixes:
+    - a/alice
+    - b/bob
+  hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
+  realtime:
+    min_bytes: 104857600
+  offline:
+    enabled: true
+    min_bytes: 1048576
+    access_age: 720h
+```
+
+`/dhome00/a/alice/run.tar` and `/dhome03/b/bob/old.dat` are eligible. `/dhome00/c/carol/run.tar` is not.
+
 `policy.realtime.min_bytes` is the close-path cutoff. A file at least that big is queued when the probe sees it close. Zero means the close path uses `min_size` and nothing higher. Files under the cutoff wait for the offline walk.
 
 `policy.fullness` is the ENOSPC guard. When a CephFS is at least `percent` full, both the close path and the scanner queue files of at least `min_bytes`, and the scanner stops requiring an old atime or mtime. `percent: 0` turns the guard off. The agent samples `statfs` at most every 5 seconds. A failed sample does not trigger the guard.
@@ -213,7 +231,29 @@ One process runs on each gateway, and every gateway uses the same file.
 
 **Mounts.** `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto its CephFS mount before the rename, because Linux `rename` cannot cross mount points, even two mounts of the same filesystem. The rewrite uses `/proc/self/mountinfo`, which is re-read on every sweep and whenever a path does not map, so a bind mount added while the daemon runs is picked up. The order of `mounts` is part of every record key and must be the same on all gateways. Leave `mounts` out when `mount` is itself the only CephFS.
 
-**Pools.** With one CephFS, `hot_pool` and `cold_pool` are the pool names. `cold_pool: none` or `disabled` turns the warm tier off. With several entries in `mounts`, each filesystem has its own pools: the hot pool of `/dhome00` is `dhome00_data` and the warm pool is `dhome00_data_cold`. `cold_pool: none` or `disabled` turns every one of those default warm pools off. Any other global `cold_pool` value leaves them on. A mount object can replace either name, or disable one filesystem: `{path: /dhome02, cold_pool: none}`. Startup logs `warm pool disabled` for each filesystem that has no warm pool. The close path, fullness, and the offline policy then leave files on that filesystem's hot pool. `enqueue`, `migrate -to capacity`, and a recall to capacity fail with `warm pool is disabled`. Promotion onto the hot pool still runs.
+**Pools.** With one CephFS, `hot_pool` and `cold_pool` are the pool names. `cold_pool: none` or `disabled` turns the warm tier off. With several entries in `mounts`, each filesystem has its own pair. The shipped layout is:
+
+| Mount | Hot pool | Warm pool |
+| --- | --- | --- |
+| `/dhome00` | `dhome00_data` | `dhome00_data_cold` |
+| `/dhome01` | `dhome01_data` | `dhome01_data_cold` |
+| `/dhome02` | `dhome02_data` | `dhome02_data_cold` |
+| `/dhome03` | `dhome03_data` | `dhome03_data_cold` |
+| `/dhome04` | `dhome04_data` | `dhome04_data_cold` |
+
+`cold_pool: none` or `disabled` turns every one of those default warm pools off. Any other global `cold_pool` value leaves them on. A mount object replaces one pair, or disables that filesystem's warm pool:
+
+```yaml
+mounts:
+  - /dhome00
+  - path: /dhome02
+    cold_pool: none
+  - path: /dhome03
+    hot_pool: dhome03_data
+    cold_pool: dhome03_hdd
+```
+
+`/dhome02` then keeps hot pool `dhome02_data` and has no warm pool. `/dhome03` uses `dhome03_hdd` instead of `dhome03_data_cold`. Startup logs `warm pool disabled` for each filesystem that has no warm pool. The close path, fullness, and the offline policy then leave files on that filesystem's hot pool. `enqueue`, `migrate -to capacity`, and a recall to capacity fail with `warm pool is disabled`. Promotion onto the hot pool still runs.
 
 **Scratch directories.** Each CephFS gets `.tiering/tmp` and `.tiering/hold` at its top, for example `/dhome00/.tiering/tmp`. Files there are never migrated. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips it. The backup image directory gets the same marker at its top level. `temp_dir` and `hold_dir` override the paths only when `mounts` is omitted, and must then be on `mount`.
 
@@ -232,16 +272,25 @@ node_id: ${hostname}
 mount: /cern/home
 # CephFS mount points behind the a-z bind mounts. Each gets .tiering/tmp and
 # .tiering/hold. rename cannot cross from a letter bind onto another mount.
+# Each mount names its hot and warm pool. cold_pool: none disables the
+# warm tier on that filesystem. Omitting the names uses <mount>_data and
+# <mount>_data_cold. hot_pool and cold_pool below are for a single CephFS.
 mounts:
-  - /dhome00
-  - /dhome01
-  - /dhome02
-  - /dhome03
-  - /dhome04
-# One CephFS uses these names. Several mounts each have their own:
-# /dhome00 uses hot pool dhome00_data and warm pool dhome00_data_cold.
-# cold_pool: none disables those default warm pools. Policy migration
-# onto a disabled warm tier is rejected.
+  - path: /dhome00
+    hot_pool: dhome00_data
+    cold_pool: dhome00_data_cold
+  - path: /dhome01
+    hot_pool: dhome01_data
+    cold_pool: dhome01_data_cold
+  - path: /dhome02
+    hot_pool: dhome02_data
+    cold_pool: dhome02_data_cold
+  - path: /dhome03
+    hot_pool: dhome03_data
+    cold_pool: dhome03_data_cold
+  - path: /dhome04
+    hot_pool: dhome04_data
+    cold_pool: dhome04_data_cold
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
 
@@ -257,8 +306,8 @@ include_rewrites: false
 min_size: 1048576
 
 # hot_extensions never migrate. An empty cold_extensions list allows every
-# other extension. prefixes are subtrees of each CephFS. "/" is the whole
-# mount and the default. A prefix is at most 256 bytes.
+# other extension. prefixes are subtrees of each CephFS, at most 256 bytes.
+# "/" is every directory. a/alice is that home on every mount.
 # realtime.min_bytes queues a file as soon as it closes.
 # fullness lowers that cutoff while a CephFS is at least percent full.
 # offline walks each CephFS. It stores each directory's ceph.dir.rctime and
@@ -268,7 +317,9 @@ min_size: 1048576
 policy:
   hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
   cold_extensions: []
-  prefixes: ["/"]
+  prefixes:
+    - a/alice
+    - b/bob
   realtime:
     min_bytes: 104857600
   fullness:

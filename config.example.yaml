@@ -23,17 +23,26 @@ node_id: ${hostname}
 mount: /cern/home
 # CephFS mount points behind the a-z bind mounts. Each gets .tiering/tmp and
 # .tiering/hold. rename cannot cross from a letter bind onto another mount.
+# hot_pool is the NVMe pool. cold_pool is the warm HDD pool. cold_pool: none
+# disables that filesystem's warm tier, and policy will not demote onto it.
+# With the names omitted, /dhome00 would still use dhome00_data and
+# dhome00_data_cold. hot_pool and cold_pool below apply only to one CephFS.
 mounts:
-  - /dhome00
-  - /dhome01
-  - /dhome02
-  - /dhome03
-  - /dhome04
-# One CephFS uses these names. Several mounts each have their own:
-# /dhome00 uses hot pool dhome00_data and warm pool dhome00_data_cold.
-# cold_pool: none (or disabled) turns those default warm pools off.
-# Policy migration onto a disabled warm tier is rejected. A single
-# mount can opt out with {path: /dhome02, cold_pool: none}.
+  - path: /dhome00
+    hot_pool: dhome00_data
+    cold_pool: dhome00_data_cold
+  - path: /dhome01
+    hot_pool: dhome01_data
+    cold_pool: dhome01_data_cold
+  - path: /dhome02
+    hot_pool: dhome02_data
+    cold_pool: dhome02_data_cold
+  - path: /dhome03
+    hot_pool: dhome03_data
+    cold_pool: dhome03_data_cold
+  - path: /dhome04
+    hot_pool: dhome04_data
+    cold_pool: dhome04_data_cold
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
 
@@ -49,8 +58,9 @@ include_rewrites: false
 min_size: 1048576
 
 # hot_extensions never migrate. An empty cold_extensions list allows every
-# other extension. prefixes select subtrees of each CephFS mount. "/" is
-# the whole mount and the default. A prefix is at most 256 bytes.
+# other extension. prefixes are subtrees of each CephFS, at most 256 bytes.
+# "/" is every directory. a/alice is /dhome00/a/alice and the same path on
+# the other mounts. An empty list means the same as "/".
 # The realtime cutoff queues a file as soon as it closes.
 # Fullness lowers that cutoff while the mount is at least percent full.
 # The offline walk is optional. It stores each directory's ceph.dir.rctime
@@ -60,7 +70,9 @@ min_size: 1048576
 policy:
   hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
   cold_extensions: []
-  prefixes: ["/"]
+  prefixes:
+    - a/alice
+    - b/bob
   realtime:
     min_bytes: 104857600
   fullness:
