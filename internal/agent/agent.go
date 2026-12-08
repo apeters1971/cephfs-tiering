@@ -219,7 +219,7 @@ func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
 	}
 	c.Path = path
 	set := a.cfg.RealtimeSet(a.diskFull(ctx, vol))
-	if !set.Match(policy.Meta{Name: filepath.Base(c.Path), Size: c.Size}, time.Now()) {
+	if !set.Match(policy.Meta{Name: filepath.Base(c.Path), Path: a.relPath(c.Path), Size: c.Size}, time.Now()) {
 		return
 	}
 	if _, warm := a.cfg.Pools(vol); warm == "" {
@@ -808,9 +808,23 @@ func (a *Agent) scanMount(ctx context.Context, vol string) (int, error) {
 
 func (a *Agent) meta(path string, info fsys.Info) policy.Meta {
 	return policy.Meta{
-		Name: filepath.Base(path), Size: info.Size,
+		Name: filepath.Base(path), Path: a.relPath(path), Size: info.Size,
 		Access: info.AccessTime, Modify: info.ModTime,
 	}
+}
+
+// relPath is path relative to the CephFS mount that holds it.
+// Subtree rules are written against that relative path.
+func (a *Agent) relPath(path string) string {
+	root, ok := a.volumeOf(path)
+	if !ok {
+		root = a.cfg.Mount
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." {
+		return ""
+	}
+	return rel
 }
 
 // consider queues a move when reconcile is on and the layout pool disagrees

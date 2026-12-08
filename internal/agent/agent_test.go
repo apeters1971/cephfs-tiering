@@ -252,6 +252,25 @@ func TestScanQueuesTapeAndRecall(t *testing.T) {
 	}
 }
 
+func TestObserveHonorsSubtree(t *testing.T) {
+	fs := fsys.NewMem()
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Policy: config.PolicyConfig{
+			Prefixes: []string{"data/alice"},
+			Realtime: config.RealtimePolicy{MinBytes: 1},
+		},
+	}
+	ag := New(cfg, memstore.New(), fs, nil, nil, nil)
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/data/alice/big.dat", Dev: 1, Inode: 3, Size: 100})
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/data/bob/big.dat", Dev: 1, Inode: 4, Size: 100})
+	keys := ag.takePending(10)
+	if len(keys) != 1 || keys[0] != record.FileKey(0, 3) {
+		t.Fatalf("subtree keys %#v", keys)
+	}
+}
+
 func TestPolicySkipsADisabledWarmPool(t *testing.T) {
 	fs := fsys.NewMem()
 	cfg := config.Config{

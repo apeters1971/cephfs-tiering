@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,6 +53,45 @@ func TestMatchWithoutAgeUsesNameAndSize(t *testing.T) {
 	s := Set{MinBytes: 10}
 	if !s.Match(Meta{Name: "a.bin", Size: 10}, time.Now()) {
 		t.Fatal("size and name are enough when no age is set")
+	}
+}
+
+func TestMatchSubtree(t *testing.T) {
+	s := Set{Prefixes: []string{"a/alice", "/a/alice/"}, MinBytes: 1}
+	now := time.Unix(1_000_000, 0)
+	if !s.Match(Meta{Name: "f", Path: "a/alice/f", Size: 1}, now) {
+		t.Fatal("file inside the subtree")
+	}
+	if s.Match(Meta{Name: "f", Path: "a/alice2/f", Size: 1}, now) {
+		t.Fatal("a neighboring directory is not the subtree")
+	}
+	if s.Match(Meta{Name: "f", Path: "b/bob/f", Size: 1}, now) {
+		t.Fatal("outside the subtree")
+	}
+	root := Set{Prefixes: []string{"/"}, MinBytes: 1}
+	if !root.Match(Meta{Name: "f", Path: "b/bob/f", Size: 1}, now) {
+		t.Fatal("/ is the whole mount")
+	}
+	norm, err := Prefixes([]string{"/a/alice/", "a/alice"})
+	if err != nil || len(norm) != 1 || norm[0] != "a/alice" {
+		t.Fatalf("normalized %v %v", norm, err)
+	}
+	if (Set{Prefixes: norm}).Stamp(false) == (Set{}).Stamp(false) {
+		t.Fatal("a subtree change must change the scan stamp")
+	}
+	whole, err := Prefixes([]string{"/", "a/alice"})
+	if err != nil || len(whole) != 0 {
+		t.Fatalf("root prefix %v %v", whole, err)
+	}
+	if (Set{Prefixes: whole}).Stamp(false) != (Set{}).Stamp(false) {
+		t.Fatal("/ is the default subtree")
+	}
+	if _, err := Prefixes([]string{"../x"}); err == nil {
+		t.Fatal("a prefix must stay on the mount")
+	}
+	long := strings.Repeat("a", MaxPrefix+1)
+	if _, err := Prefixes([]string{long}); err == nil {
+		t.Fatal("prefix longer than 256 bytes")
 	}
 }
 

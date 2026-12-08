@@ -49,7 +49,9 @@ include_rewrites: false
 min_size: 1048576
 
 # hot_extensions never migrate. An empty cold_extensions list allows every
-# other extension. The realtime cutoff queues a file as soon as it closes.
+# other extension. prefixes select subtrees of each CephFS mount. "/" is
+# the whole mount and the default. A prefix is at most 256 bytes.
+# The realtime cutoff queues a file as soon as it closes.
 # Fullness lowers that cutoff while the mount is at least percent full.
 # The offline walk is optional. It stores each directory's ceph.dir.rctime
 # and skips a subtree that has not changed. access_age and modify_age are
@@ -58,6 +60,7 @@ min_size: 1048576
 policy:
   hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
   cold_extensions: []
+  prefixes: ["/"]
   realtime:
     min_bytes: 104857600
   fullness:

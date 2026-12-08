@@ -101,10 +101,12 @@ type NATSConfig struct {
 
 // PolicyConfig selects files for the close path, the fullness trigger, and
 // the offline walk. Hot extensions never migrate. An empty cold list allows
-// every other extension.
+// every other extension. Prefixes select subtrees relative to each CephFS
+// mount. Empty and "/" are the whole mount.
 type PolicyConfig struct {
 	HotExtensions  []string       `yaml:"hot_extensions"`
 	ColdExtensions []string       `yaml:"cold_extensions"`
+	Prefixes       []string       `yaml:"prefixes"`
 	Realtime       RealtimePolicy `yaml:"realtime"`
 	Fullness       FullnessPolicy `yaml:"fullness"`
 	Offline        OfflinePolicy  `yaml:"offline"`
@@ -427,6 +429,7 @@ func (c Config) RealtimeSet(full bool) policy.Set {
 	}
 	return policy.Set{
 		Hot: c.Policy.HotExtensions, Cold: c.Policy.ColdExtensions, MinBytes: min,
+		Prefixes: c.policyPrefixes(),
 	}
 }
 
@@ -451,8 +454,18 @@ func (c Config) OfflineSet(full bool) policy.Set {
 	}
 	return policy.Set{
 		Hot: hot, Cold: cold, MinBytes: min, AccessAge: access, ModifyAge: modify,
-		Reconcile: c.Policy.Offline.Reconcile,
+		Prefixes: c.policyPrefixes(), Reconcile: c.Policy.Offline.Reconcile,
 	}
+}
+
+// policyPrefixes is the subtree list for the disk tiers. A config that
+// fails validation matches nothing, so a bad prefix cannot demote the tree.
+func (c Config) policyPrefixes() []string {
+	prefs, err := policy.Prefixes(c.Policy.Prefixes)
+	if err != nil {
+		return []string{"\x00"}
+	}
+	return prefs
 }
 
 func floorBytes(floor, configured int64) int64 {
@@ -529,6 +542,9 @@ func (c Config) Validate() error {
 	}
 	if c.Policy.Offline.Interval < 0 || c.Policy.Offline.AccessAge < 0 || c.Policy.Offline.ModifyAge < 0 {
 		return fmt.Errorf("policy durations must be >= 0")
+	}
+	if _, err := policy.Prefixes(c.Policy.Prefixes); err != nil {
+		return err
 	}
 	if c.Policy.Archive.MinBytes < 0 || c.Policy.Archive.AccessAge < 0 || c.Policy.Archive.ModifyAge < 0 {
 		return fmt.Errorf("archive policy thresholds must be >= 0")

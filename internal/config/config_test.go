@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -106,6 +107,27 @@ func TestDisabledWarmPoolIsRejectedByName(t *testing.T) {
 		if hot, _ := cfg.Pools("/dhome04"); hot != "dhome04_data" {
 			t.Fatalf("hot pool %s", hot)
 		}
+	}
+}
+
+func TestSubtreePrefixValidation(t *testing.T) {
+	ok := Config{NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold", Policy: PolicyConfig{Prefixes: []string{"/", "a/alice"}}}
+	ok.ApplyDefaults()
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if prefs := ok.policyPrefixes(); len(prefs) != 0 {
+		t.Fatalf("slash selects the whole mount, got %v", prefs)
+	}
+	narrow := ok
+	narrow.Policy.Prefixes = []string{"/a/alice/"}
+	if prefs := narrow.policyPrefixes(); len(prefs) != 1 || prefs[0] != "a/alice" {
+		t.Fatalf("prefix %v", prefs)
+	}
+	bad := ok
+	bad.Policy.Prefixes = []string{strings.Repeat("a", 257)}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("a prefix longer than 256 bytes must be rejected")
 	}
 }
 

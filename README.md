@@ -113,6 +113,8 @@ The eBPF map is keyed by the kernel's `s_dev`, and `stat` reports a differently 
 
 `policy.hot_extensions` never migrates, on the close path or the scanner. Names are matched by suffix, without regard to case, so `.tar.gz` matches `dump.TAR.GZ`. `policy.cold_extensions` is an allow-list when it is non-empty. An empty list allows every extension that is not hot.
 
+`policy.prefixes` selects subtrees, relative to each CephFS mount. `a/alice` matches `/dhome00/a/alice` and everything under it, and does not match `/dhome00/a/alice2`. `"/"` is the whole mount. An empty list means the same thing, so the rules apply everywhere until a prefix is set. Listing `"/"` together with a narrower prefix still selects the whole mount. A prefix may be at most 256 bytes, which is as much path as the close probe keeps. The offline walk uses the same list. A file outside the selected subtrees stays where it is, and reconcile moves a warm copy of such a file back to the hot pool. Tape keeps its own `policy.archive.prefixes`.
+
 `policy.realtime.min_bytes` is the close-path cutoff. A file at least that big is queued when the probe sees it close. Zero means the close path uses `min_size` and nothing higher. Files under the cutoff wait for the offline walk.
 
 `policy.fullness` is the ENOSPC guard. When a CephFS is at least `percent` full, both the close path and the scanner queue files of at least `min_bytes`, and the scanner stops requiring an old atime or mtime. `percent: 0` turns the guard off. The agent samples `statfs` at most every 5 seconds. A failed sample does not trigger the guard.
@@ -255,7 +257,9 @@ include_rewrites: false
 min_size: 1048576
 
 # hot_extensions never migrate. An empty cold_extensions list allows every
-# other extension. realtime.min_bytes queues a file as soon as it closes.
+# other extension. prefixes are subtrees of each CephFS. "/" is the whole
+# mount and the default. A prefix is at most 256 bytes.
+# realtime.min_bytes queues a file as soon as it closes.
 # fullness lowers that cutoff while a CephFS is at least percent full.
 # offline walks each CephFS. It stores each directory's ceph.dir.rctime and
 # skips a subtree that has not changed. access_age and modify_age are
@@ -264,6 +268,7 @@ min_size: 1048576
 policy:
   hot_extensions: [".tmp", ".swp", ".lock", ".partial"]
   cold_extensions: []
+  prefixes: ["/"]
   realtime:
     min_bytes: 104857600
   fullness:
