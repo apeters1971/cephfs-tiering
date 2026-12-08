@@ -3,6 +3,7 @@ package dash
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"time"
 
 	"cephfs-tiering/internal/backup"
@@ -11,15 +12,53 @@ import (
 	"cephfs-tiering/internal/store"
 )
 
+const gatewayTTL = 6 * time.Second
+
+// GatewayStatus is one gateway's latest heartbeat from the shared store.
+type GatewayStatus struct {
+	ID       string `json:"id"`
+	Live     bool   `json:"live"`
+	Self     bool   `json:"self,omitempty"`
+	Active   int    `json:"active"`
+	MaxTasks int    `json:"max_tasks"`
+	Demand   int    `json:"demand"`
+	AgeMs    int64  `json:"age_ms"`
+}
+
+// FileItem is one active or failed file record surfaced on the dashboard.
+type FileItem struct {
+	Path     string `json:"path"`
+	Vol      int    `json:"vol"`
+	Size     int64  `json:"size"`
+	Target   string `json:"target"`
+	State    string `json:"state"`
+	Owner    string `json:"owner,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// VolStats is the tiering population for one CephFS mount index.
+type VolStats struct {
+	Queued   int   `json:"queued"`
+	Running  int   `json:"running"`
+	Executed int   `json:"executed"`
+	Failed   int   `json:"failed"`
+	Bytes    int64 `json:"bytes"`
+}
+
 // Tiering is the current population of file records in the shared store.
 type Tiering struct {
-	Queued    int   `json:"queued"`
-	Running   int   `json:"running"`
-	Executed  int   `json:"executed"`
-	Failed    int   `json:"failed"`
-	Skipped   int   `json:"skipped"`
-	BytesWait int64 `json:"bytes_queued"`
-	BytesDone int64 `json:"bytes_executed"`
+	Queued    int              `json:"queued"`
+	Running   int              `json:"running"`
+	Executed  int              `json:"executed"`
+	Failed    int              `json:"failed"`
+	Skipped   int              `json:"skipped"`
+	BytesWait int64            `json:"bytes_queued"`
+	BytesDone int64            `json:"bytes_executed"`
+	ByState   map[string]int   `json:"by_state,omitempty"`
+	ByVol     map[int]VolStats `json:"by_vol,omitempty"`
+	Active    []FileItem       `json:"active,omitempty"`
+	Errors    []FileItem       `json:"errors,omitempty"`
 }
 
 // RunningBackup is one tree whose lease says a backup is in progress.
@@ -43,13 +82,14 @@ type Backups struct {
 
 // View is one dashboard sample.
 type View struct {
-	Node           string    `json:"node"`
-	Gateways       int       `json:"gateways"`
-	Now            time.Time `json:"now"`
-	Tiering        Tiering   `json:"tiering"`
-	Timeline       []Point   `json:"timeline"`
-	Backup         Backups   `json:"backup"`
-	BackupTimeline []Point   `json:"backup_timeline"`
+	Node           string          `json:"node"`
+	Gateways       int             `json:"gateways"`
+	GatewayList    []GatewayStatus `json:"gateway_list,omitempty"`
+	Now            time.Time       `json:"now"`
+	Tiering        Tiering         `json:"tiering"`
+	Timeline       []Point         `json:"timeline"`
+	Backup         Backups         `json:"backup"`
+	BackupTimeline []Point         `json:"backup_timeline"`
 }
 
 // Snapshot reads the shared store. Counts and both timelines include every gateway.
@@ -62,6 +102,10 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 	view := View{
 		Node: node, Now: now,
 		Timeline: tier, BackupTimeline: back,
+		Tiering: Tiering{
+			ByState: map[string]int{},
+			ByVol:   map[int]VolStats{},
+		},
 	}
 	gws, err := st.List(ctx, "gw.")
 	if err != nil {
@@ -70,37 +114,79 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 	var beats []membership.Beat
 	for _, kv := range gws {
 		var beat membership.Beat
-		if json.Unmarshal(kv.Value, &beat) == nil {
+		if json.Unmarshal(kv.Value, &beat) == nil && beat.ID != "" {
 			beats = append(beats, beat)
 		}
 	}
-	view.Gateways = len(membership.Live(beats, now, 6*time.Second))
+	view.Gateways = len(membership.Live(beats, now, gatewayTTL))
+	sort.Slice(beats, func(i, j int) bool { return beats[i].ID < beats[j].ID })
+	for _, b := range beats {
+		age := time.Duration(0)
+		if b.At > 0 {
+			age = now.Sub(time.Unix(0, b.At))
+			if age < 0 {
+				age = 0
+			}
+		}
+		live := b.At > 0 && age <= gatewayTTL
+		view.GatewayList = append(view.GatewayList, GatewayStatus{
+			ID:       b.ID,
+			Live:     live,
+			Self:     b.ID == node,
+			Active:   b.Active,
+			MaxTasks: b.MaxTasks,
+			Demand:   b.Demand,
+			AgeMs:    age.Milliseconds(),
+		})
+	}
 
 	files, err := st.List(ctx, "file.")
 	if err != nil {
 		return view, err
 	}
+	var active, failed []FileItem
 	for _, kv := range files {
 		rec, err := record.Unmarshal(kv.Value)
 		if err != nil {
 			continue
 		}
+		view.Tiering.ByState[string(rec.State)]++
+		vs := view.Tiering.ByVol[rec.Vol]
 		switch rec.State {
 		case record.StateHot, record.StatePromote, record.StateArchive, record.StateRecall:
 			view.Tiering.Queued++
 			view.Tiering.BytesWait += rec.Size
+			vs.Queued++
 		case record.StateClaimed, record.StateMigrating:
 			view.Tiering.Running++
 			view.Tiering.BytesWait += rec.Size
+			vs.Running++
+			active = append(active, fileItem(rec))
 		case record.StateCold, record.StatePromoted, record.StateArchived:
 			view.Tiering.Executed++
 			view.Tiering.BytesDone += rec.Size
+			vs.Executed++
+			vs.Bytes += rec.Size
 		case record.StateError:
 			view.Tiering.Failed++
+			vs.Failed++
+			failed = append(failed, fileItem(rec))
 		case record.StateSkipped:
 			view.Tiering.Skipped++
 		}
+		view.Tiering.ByVol[rec.Vol] = vs
 	}
+	sort.Slice(active, func(i, j int) bool { return active[i].Path < active[j].Path })
+	if len(active) > 15 {
+		active = active[:15]
+	}
+	view.Tiering.Active = active
+
+	sort.Slice(failed, func(i, j int) bool { return failed[i].Path < failed[j].Path })
+	if len(failed) > 15 {
+		failed = failed[:15]
+	}
+	view.Tiering.Errors = failed
 
 	trees, err := st.List(ctx, "bk.")
 	if err != nil {
@@ -125,14 +211,36 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		}
 		if st.BusyUntil > now.UnixNano() {
 			view.Backup.Running++
-			if len(view.Backup.Active) < 12 {
-				view.Backup.Active = append(view.Backup.Active, RunningBackup{
-					Path: st.Path, Owner: st.Owner, Kind: backupKind(st),
-				})
-			}
+			view.Backup.Active = append(view.Backup.Active, RunningBackup{
+				Path: st.Path, Owner: st.Owner, Kind: backupKind(st),
+			})
 		}
 	}
+	sort.Slice(view.Backup.Active, func(i, j int) bool { return view.Backup.Active[i].Path < view.Backup.Active[j].Path })
+	if len(view.Backup.Active) > 12 {
+		view.Backup.Active = view.Backup.Active[:12]
+	}
 	return view, nil
+}
+
+func fileItem(rec record.File) FileItem {
+	target := rec.Target
+	if target == "" {
+		target = record.TargetCold
+	}
+	if target == record.TargetRecall && rec.RecallTo != "" {
+		target = "recall → " + rec.RecallTo
+	}
+	return FileItem{
+		Path:     rec.Path,
+		Vol:      rec.Vol,
+		Size:     rec.Size,
+		Target:   target,
+		State:    string(rec.State),
+		Owner:    rec.Owner,
+		Attempts: rec.Attempts,
+		Error:    rec.LastError,
+	}
 }
 
 func backupKind(st backup.State) string {

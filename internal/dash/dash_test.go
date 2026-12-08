@@ -81,9 +81,9 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	st := memstore.New()
 	ctx := context.Background()
 	putFile(t, st, record.File{Path: "/a", Dev: 1, Inode: 1, Size: 10, State: record.StateHot})
-	putFile(t, st, record.File{Path: "/b", Dev: 1, Inode: 2, Size: 20, State: record.StateMigrating})
+	putFile(t, st, record.File{Path: "/b", Dev: 1, Inode: 2, Size: 20, State: record.StateMigrating, Owner: "gw-1"})
 	putFile(t, st, record.File{Path: "/c", Dev: 1, Inode: 3, Size: 30, State: record.StateCold})
-	putFile(t, st, record.File{Path: "/d", Dev: 1, Inode: 4, Size: 40, State: record.StateError})
+	putFile(t, st, record.File{Path: "/d", Dev: 1, Inode: 4, Size: 40, State: record.StateError, LastError: "pool full"})
 	raw, _ := json.Marshal(backup.State{
 		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000,
 		Incr: "incr-1", IncrBytes: 400, BusyUntil: time.Now().Add(time.Minute).UnixNano(),
@@ -91,7 +91,7 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if _, err := st.Create(ctx, backup.Key("home/a"), raw); err != nil {
 		t.Fatal(err)
 	}
-	beat, _ := json.Marshal(membership.Beat{ID: "gw-1", At: time.Now().UnixNano()})
+	beat, _ := json.Marshal(membership.Beat{ID: "gw-1", Active: 1, MaxTasks: 2, Demand: 3, At: time.Now().UnixNano()})
 	if _, err := st.Put(ctx, record.GatewayKey("gw-1"), beat); err != nil {
 		t.Fatal(err)
 	}
@@ -105,14 +105,26 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if view.Tiering.BytesWait != 30 || view.Tiering.BytesDone != 30 {
 		t.Fatalf("bytes %+v", view.Tiering)
 	}
+	if view.Tiering.ByState["cold"] != 1 || view.Tiering.ByState["hot"] != 1 {
+		t.Fatalf("by_state %+v", view.Tiering.ByState)
+	}
+	if v0 := view.Tiering.ByVol[0]; v0.Queued != 1 || v0.Running != 1 || v0.Executed != 1 || v0.Failed != 1 || v0.Bytes != 30 {
+		t.Fatalf("by_vol %+v", v0)
+	}
+	if len(view.Tiering.Active) != 1 || view.Tiering.Active[0].Path != "/b" || view.Tiering.Active[0].Owner != "gw-1" {
+		t.Fatalf("tier active %+v", view.Tiering.Active)
+	}
+	if len(view.Tiering.Errors) != 1 || view.Tiering.Errors[0].Path != "/d" || view.Tiering.Errors[0].Error != "pool full" {
+		t.Fatalf("tier errors %+v", view.Tiering.Errors)
+	}
 	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 {
 		t.Fatalf("backup %+v", view.Backup)
 	}
 	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" {
 		t.Fatalf("active %+v", view.Backup.Active)
 	}
-	if view.Gateways != 1 {
-		t.Fatal(view.Gateways)
+	if view.Gateways != 1 || len(view.GatewayList) != 1 || !view.GatewayList[0].Self || !view.GatewayList[0].Live {
+		t.Fatalf("gateways %d %+v", view.Gateways, view.GatewayList)
 	}
 }
 

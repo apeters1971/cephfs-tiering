@@ -1,7 +1,7 @@
 # Go 1.27 or newer must be on PATH. Enterprise Linux does not ship it.
 # The eBPF object is GPL-2.0-only: the kernel requires that license for the
 # helpers this probe calls. Userspace is shipped in the same package.
-%{!?pkgversion:%global pkgversion 0.1.4}
+%{!?pkgversion:%global pkgversion 0.1.5}
 %{!?pkgrelease:%global pkgrelease 1}
 %{!?_build_path:%global _build_path /usr/bin:/bin}
 # Go 1.25+ emits DWARF 5. debugedit on Rocky Linux 9 cannot read it, so the
@@ -70,6 +70,9 @@ install -D -m 0644 config.example.yaml %{buildroot}%{_sysconfdir}/cephfs-tiering
 %config(noreplace) %{_sysconfdir}/cephfs-tiering/config.yaml
 
 %changelog
+* Tue Dec 08 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.5-1
+- Redesign the dashboard with a live gateway-to-CephFS architecture diagram, custom logo, interactive charts, and light/dark themes.
+
 * Tue Dec 08 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.4-1
 - Show the loaded configuration on the dashboard. Passwords and the tape token stay off the page.
 

@@ -4,331 +4,1725 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cephfs-tiering</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230f172a'/%3E%3Cstop offset='1' stop-color='%231e293b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='40' height='40' rx='10' fill='url(%23bg)'/%3E%3Cpath d='M20 7L32 13L20 19L8 13Z' fill='%2338bdf8'/%3E%3Cpath d='M8 19.5L20 25.5L32 19.5' fill='none' stroke='%232dd4bf' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M8 26.5L20 32.5L32 26.5' fill='none' stroke='%23a78bfa' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
-    --ink: #1c1917;
-    --muted: #57534e;
-    --line: #e7e5e4;
-    --paper: #f6f3ee;
-    --card: #fffdfb;
-    --teal: #0f766e;
-    --teal-soft: #ccfbf1;
-    --amber: #b45309;
-    --amber-soft: #ffedd5;
+    --bg: #f1f5f9;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --surface-3: #f1f5f9;
+    --ink: #0f172a;
+    --ink-2: #334155;
+    --muted: #64748b;
+    --line: #e2e8f0;
+    --line-2: #cbd5e1;
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --green: #10b981;
+    --green-ink: #047857;
+    --green-bg: #ecfdf5;
+    --green-bd: #a7f3d0;
+    --teal: #0d9488;
+    --teal-bg: #f0fdfa;
+    --teal-bd: #99f6e4;
+    --blue: #2563eb;
+    --blue-bg: #eff6ff;
+    --blue-bd: #bfdbfe;
+    --amber: #d97706;
+    --amber-bg: #fffbeb;
+    --amber-bd: #fde68a;
+    --red: #ef4444;
+    --red-ink: #dc2626;
+    --red-bg: #fef2f2;
+    --red-bd: #fecaca;
+    --violet: #7c3aed;
+    --violet-bg: #f5f3ff;
+    --violet-bd: #ddd6fe;
+    --chip-bg: #f1f5f9;
+    --chip-bd: #e2e8f0;
+    --grid: #e2e8f0;
+    --wire: #cbd5e1;
+    --bar-hover: rgba(15, 23, 42, 0.06);
+    --tip-bg: #0f172a;
+    --tip-ink: #f8fafc;
+    --topo-bg: linear-gradient(180deg, #fafcff 0%, #f4f7fb 100%);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, system-ui, sans-serif;
+  }
+  [data-theme="dark"] {
+    --bg: #080d1a;
+    --surface: #111827;
+    --surface-2: #162033;
+    --surface-3: #1e293b;
+    --ink: #f1f5f9;
+    --ink-2: #cbd5e1;
+    --muted: #94a3b8;
+    --line: #1f2937;
+    --line-2: #334155;
+    --shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+    --green: #34d399;
+    --green-ink: #34d399;
+    --green-bg: rgba(16, 185, 129, 0.14);
+    --green-bd: rgba(52, 211, 153, 0.35);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.13);
+    --teal-bd: rgba(45, 212, 191, 0.32);
+    --blue: #60a5fa;
+    --blue-bg: rgba(96, 165, 250, 0.14);
+    --blue-bd: rgba(96, 165, 250, 0.35);
+    --amber: #fbbf24;
+    --amber-bg: rgba(251, 191, 36, 0.14);
+    --amber-bd: rgba(251, 191, 36, 0.35);
+    --red: #f87171;
+    --red-ink: #f87171;
+    --red-bg: rgba(248, 113, 113, 0.14);
+    --red-bd: rgba(248, 113, 113, 0.35);
+    --violet: #a78bfa;
+    --violet-bg: rgba(167, 139, 250, 0.14);
+    --violet-bd: rgba(167, 139, 250, 0.35);
+    --chip-bg: #1e293b;
+    --chip-bd: #334155;
+    --grid: #1e293b;
+    --wire: #334155;
+    --bar-hover: rgba(255, 255, 255, 0.06);
+    --tip-bg: #f8fafc;
+    --tip-ink: #0f172a;
+    --topo-bg: linear-gradient(180deg, #0d1424 0%, #111b2e 100%);
   }
   * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
   body {
-    margin: 0;
-    background: var(--paper);
+    background: var(--bg);
     color: var(--ink);
-    font: 15px/1.45 system-ui, sans-serif;
+    font: 14px/1.5 var(--sans);
+    -webkit-font-smoothing: antialiased;
   }
-  header {
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .nowrap { white-space: nowrap; }
+
+  /* Top bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 0 24px;
+    min-height: 60px;
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    align-items: baseline;
     gap: 16px;
-    padding: 22px 28px 8px;
+    flex-wrap: wrap;
   }
-  h1 { font-size: 22px; font-weight: 650; margin: 0; letter-spacing: -0.02em; }
-  h2 { font-size: 15px; margin: 0 0 12px; font-weight: 650; }
-  .meta { color: var(--muted); font-size: 13px; }
-  main { padding: 8px 28px 40px; max-width: 1100px; }
-  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 14px 16px 12px;
-  }
-  .card .k { color: var(--muted); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
-  .card .v { font-size: 28px; font-weight: 650; letter-spacing: -0.03em; margin-top: 4px; }
-  .card .s { color: var(--muted); font-size: 12px; min-height: 1.2em; }
-  .card.fail .v { color: var(--amber); }
-  .panel {
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 16px;
-    margin: 12px 0;
-  }
-  .bars { display: flex; align-items: flex-end; gap: 3px; height: 120px; }
-  .bars i {
-    flex: 1;
+  .brand {
     display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    height: 100%;
+    align-items: center;
+    gap: 11px;
     min-width: 0;
   }
-  .bars b, .bars s {
+  .logo {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
     display: block;
-    width: 100%;
-    border-radius: 2px 2px 0 0;
+    filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.16));
   }
-  .bars b { background: var(--teal); }
-  .bars s { background: var(--amber); }
-  .legend { color: var(--muted); font-size: 12px; margin-top: 8px; }
-  .legend em { font-style: normal; }
-  .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 10px; }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th { text-align: left; color: var(--muted); font-weight: 550; font-size: 12px; }
-  td, th { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); }
-  .empty { color: var(--muted); }
-  h3 {
-    font-size: 12px;
-    margin: 18px 0 8px;
+  .brand-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.15;
+  }
+  .brand-name {
+    font-size: 15.5px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    white-space: nowrap;
+  }
+  .brand-name span { color: var(--teal); font-weight: 650; }
+  .brand-sub {
+    font-family: var(--mono);
+    font-size: 11px;
     color: var(--muted);
-    font-weight: 650;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
+    white-space: nowrap;
   }
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 32px; }
-  .kv { display: grid; grid-template-columns: minmax(128px, 40%) 1fr; gap: 3px 12px; margin: 0; }
-  .kv dt { color: var(--muted); }
-  .kv dd { margin: 0; overflow-wrap: anywhere; }
-  .off { color: var(--amber); font-weight: 650; }
-  .on { color: var(--teal); font-weight: 650; }
-  .peers { margin: 4px 0 0; padding-left: 18px; }
-  .peers li { overflow-wrap: anywhere; }
-  tr.warm td:first-child { box-shadow: inset 3px 0 0 var(--teal); padding-left: 10px; }
-  tr.hotonly td:first-child { box-shadow: inset 3px 0 0 var(--amber); padding-left: 10px; }
-  td.sub { color: var(--muted); font-size: 12px; }
-  @media (max-width: 800px) {
-    .cards { grid-template-columns: repeat(2, 1fr); }
-    .cols { grid-template-columns: 1fr; }
-    header, main { padding-left: 16px; padding-right: 16px; }
+
+  /* Navigation tabs */
+  nav.tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 3px;
+  }
+  .tab {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: 550 13px/1 var(--sans);
+    padding: 7px 14px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 120ms, color 120ms;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab.active {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+  .tab-badge {
+    font-size: 11px;
+    font-weight: 650;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tab-badge.err { background: var(--red-bg); color: var(--red-ink); border: 1px solid var(--red-bd); }
+  .tab-badge.run { background: var(--blue-bg); color: var(--blue); border: 1px solid var(--blue-bd); }
+
+  /* Right controls */
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 5px 12px;
+    white-space: nowrap;
+  }
+  .pulse {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5);
+    animation: pulse 2.2s infinite;
+    flex-shrink: 0;
+  }
+  .pulse.warn { background: var(--amber); animation: none; }
+  .pulse.bad { background: var(--red); animation: none; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5); }
+    70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+  }
+  .clock { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
+  .icon-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink-2);
+    border-radius: 8px;
+    height: 32px;
+    padding: 0 11px;
+    font: 550 12.5px/1 var(--sans);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: border-color 120ms, background 120ms;
+  }
+  .icon-btn:hover { background: var(--surface-2); border-color: var(--line-2); color: var(--ink); }
+
+  /* Layout */
+  main {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px 24px 48px;
+  }
+  .view { display: none; }
+  .view.active { display: block; }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+
+  /* KPI cards */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 15px 18px 13px;
+    box-shadow: var(--shadow);
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3px;
+    background: var(--accent, var(--line-2));
+  }
+  .kpi.teal { --accent: var(--green); }
+  .kpi.blue { --accent: var(--blue); }
+  .kpi.violet { --accent: var(--violet); }
+  .kpi.amber { --accent: var(--amber); }
+  .kpi.red { --accent: var(--red); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .kpi-val {
+    font-size: 29px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    margin: 5px 0 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi.red .kpi-val { color: var(--red-ink); }
+  .kpi-sub { font-size: 12.5px; color: var(--muted); min-height: 18px; }
+
+  /* Panels */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .panel.danger { border-color: var(--red-bd); }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    font-size: 14px;
+    font-weight: 650;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panel-sub { font-size: 12.5px; color: var(--muted); }
+  .panel-body { padding: 16px 18px; }
+  .panel-body.flush { padding: 0; }
+
+  /* Architecture topology canvas */
+  .topo-body {
+    padding: 14px 16px 12px;
+    background: var(--topo-bg);
+  }
+  .topo-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: none;
+  }
+  .topo-node { cursor: pointer; }
+  .topo-node .node-box { transition: filter 120ms, stroke-width 120ms; }
+  .topo-node:hover .node-box { filter: drop-shadow(0 4px 10px rgba(15, 23, 42, 0.14)); }
+  .flow-line {
+    stroke-dasharray: 6 6;
+    animation: dashflow 1.05s linear infinite;
+  }
+  .flow-line-rev {
+    stroke-dasharray: 6 6;
+    animation: dashflow-rev 1.05s linear infinite;
+  }
+  @keyframes dashflow {
+    from { stroke-dashoffset: 24; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes dashflow-rev {
+    from { stroke-dashoffset: 0; }
+    to { stroke-dashoffset: 24; }
+  }
+  .live-halo {
+    animation: halo 2.2s ease-out infinite;
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  @keyframes halo {
+    0% { opacity: 0.7; transform: scale(1); }
+    100% { opacity: 0; transform: scale(2.4); }
+  }
+  .topo-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 18px;
+    border-top: 1px solid var(--line);
+    background: var(--surface);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* Segmented control */
+  .seg {
+    display: inline-flex;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: 550 12px/1 var(--sans);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+
+  /* Badges & chips */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--chip-bd);
+    background: var(--chip-bg);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .pill.on { background: var(--green-bg); color: var(--green-ink); border-color: var(--green-bd); }
+  .pill.off { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd); }
+  .pill.blue { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-bd); }
+  .pill.violet { background: var(--violet-bg); color: var(--violet); border-color: var(--violet-bd); }
+  .pill.red { background: var(--red-bg); color: var(--red-ink); border-color: var(--red-bd); }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--chip-bg);
+    border: 1px solid var(--chip-bd);
+    color: var(--ink);
+  }
+
+  /* Charts */
+  .chart-wrap { position: relative; width: 100%; }
+  .chart-svg { width: 100%; height: 195px; display: block; overflow: visible; }
+  .chart-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .legend-items { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .dot.round { border-radius: 50%; }
+
+  /* Floating tooltip */
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 60;
+    background: var(--tip-bg);
+    color: var(--tip-ink);
+    padding: 9px 12px;
+    border-radius: 9px;
+    font-size: 12px;
+    line-height: 1.45;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.25);
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 90ms, transform 90ms;
+    max-width: 340px;
+  }
+  .tooltip.show { opacity: 1; transform: translateY(0); }
+  .tooltip .tt-title { font-family: var(--mono); font-weight: 700; font-size: 12px; margin-bottom: 3px; }
+  .tooltip .tt-sub { font-size: 11px; opacity: 0.78; margin-bottom: 4px; }
+  .tooltip .tt-row { display: flex; justify-content: space-between; gap: 14px; }
+
+  /* State breakdown strip */
+  .breakdown {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .b-item {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 14px;
+    box-shadow: var(--shadow);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .b-name { font-size: 12.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 7px; }
+  .b-nums { font-variant-numeric: tabular-nums; font-weight: 650; font-size: 13.5px; white-space: nowrap; }
+  .b-sub { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-left: 4px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  thead th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: var(--surface-2);
+    padding: 9px 16px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--surface-2); }
+  .empty-row td { color: var(--muted); text-align: center; padding: 22px 16px; }
+  .path-cell { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .err-text { color: var(--red-ink); font-size: 12.5px; }
+  .sub-path { color: var(--muted); font-family: var(--mono); font-size: 11.5px; line-height: 1.5; }
+  tr.fs-warm td:first-child { box-shadow: inset 3px 0 0 var(--green); }
+  tr.fs-off td:first-child { box-shadow: inset 3px 0 0 var(--amber); }
+
+  /* Two-column grids */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+
+  /* Key-value lists */
+  .kv { display: grid; grid-template-columns: minmax(132px, 38%) 1fr; margin: 0; }
+  .kv dt, .kv dd { padding: 7px 0; border-bottom: 1px solid var(--line); margin: 0; }
+  .kv dt { color: var(--muted); font-size: 13px; padding-right: 12px; }
+  .kv dd { color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+  .kv dt:last-of-type, .kv dd:last-of-type { border-bottom: 0; }
+
+  .banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .banner.warn { background: var(--amber-bg); border-color: var(--amber-bd); color: var(--ink); }
+  .banner.err { background: var(--red-bg); border-color: var(--red-bd); color: var(--red-ink); }
+
+  .peer-list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .peer-list li { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+
+  @media (max-width: 1020px) {
+    .breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2 { grid-template-columns: 1fr; }
+    .topbar-inner { padding: 10px 16px; }
+    main { padding: 16px 16px 40px; }
   }
 </style>
 </head>
 <body>
-<header>
-  <h1>cephfs-tiering</h1>
-  <div class="meta" id="meta">loading</div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <!-- Custom cephfs-tiering 3-tier storage emblem -->
+      <svg class="logo" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs>
+          <linearGradient id="logo-bg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#0f172a"/>
+            <stop offset="100%" stop-color="#1e293b"/>
+          </linearGradient>
+          <linearGradient id="tier-hot" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#38bdf8"/>
+            <stop offset="100%" stop-color="#2563eb"/>
+          </linearGradient>
+          <linearGradient id="tier-warm" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#34d399"/>
+            <stop offset="100%" stop-color="#0d9488"/>
+          </linearGradient>
+          <linearGradient id="tier-cold" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#c084fc"/>
+            <stop offset="100%" stop-color="#7c3aed"/>
+          </linearGradient>
+        </defs>
+        <rect x="1" y="1" width="38" height="38" rx="10" fill="url(#logo-bg)" stroke="#334155" stroke-width="1"/>
+        <!-- Top Hot NVMe slab -->
+        <polygon points="20,6.5 32.5,12.5 20,18.5 7.5,12.5" fill="url(#tier-hot)"/>
+        <!-- Middle Warm HDD chevron -->
+        <polyline points="8,19.2 20,25.2 32,19.2" fill="none" stroke="url(#tier-warm)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <!-- Bottom Cold Tape chevron -->
+        <polyline points="8,26 20,32 32,26" fill="none" stroke="url(#tier-cold)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <!-- Subtle tiering flow dot -->
+        <circle cx="20" cy="12.5" r="2" fill="#ffffff" opacity="0.92"/>
+      </svg>
+      <div class="brand-text">
+        <span class="brand-name">cephfs<span>-tiering</span></span>
+        <span class="brand-sub" id="node-tag">connecting…</span>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">
+        Overview <span class="tab-badge err" id="tab-err" style="display:none">0</span>
+      </button>
+      <button class="tab" data-tab="backup" role="tab" aria-selected="false">
+        Backup <span class="tab-badge run" id="tab-bk" style="display:none">0</span>
+      </button>
+      <button class="tab" data-tab="config" role="tab" aria-selected="false">
+        Configuration
+      </button>
+    </nav>
+
+    <div class="controls">
+      <div class="status-pill" id="status-pill">
+        <span class="pulse" id="pulse"></span>
+        <span id="gw-summary">connecting…</span>
+        <span class="clock" id="clock"></span>
+      </div>
+      <button class="icon-btn" id="refresh-btn" type="button" title="Refresh now">Refresh</button>
+      <button class="icon-btn" id="theme-btn" type="button" title="Toggle light or dark theme">Dark</button>
+    </div>
+  </div>
 </header>
+
 <main>
-  <h2>Tiering</h2>
-  <div class="cards">
-    <div class="card"><div class="k">Queued</div><div class="v" id="queued">–</div><div class="s" id="queued-b"></div></div>
-    <div class="card"><div class="k">Running</div><div class="v" id="running">–</div><div class="s">claimed or copying</div></div>
-    <div class="card"><div class="k">Executed</div><div class="v" id="executed">–</div><div class="s" id="executed-b"></div></div>
-    <div class="card fail"><div class="k">Failed</div><div class="v" id="failed">–</div><div class="s" id="skipped"></div></div>
-  </div>
-  <section class="panel">
-    <h2>Migrations across the gateways</h2>
-    <div class="bars" id="tier-bars"></div>
-    <div class="legend"><span class="swatch" style="background:#0f766e"></span>finished <span class="swatch" style="background:#b45309"></span>failed <em id="tier-note"></em></div>
+  <div id="conn-err" class="banner err" style="display:none; margin-bottom:16px"></div>
+
+  <!-- OVERVIEW -->
+  <section class="view active" id="view-overview">
+    <div class="stack">
+      <div class="kpis">
+        <div class="kpi blue">
+          <div class="kpi-label">Queued</div>
+          <div class="kpi-val" id="queued">–</div>
+          <div class="kpi-sub" id="queued-b">waiting to migrate</div>
+        </div>
+        <div class="kpi violet">
+          <div class="kpi-label">Running</div>
+          <div class="kpi-val" id="running">–</div>
+          <div class="kpi-sub" id="running-s">claimed or copying</div>
+        </div>
+        <div class="kpi teal">
+          <div class="kpi-label">Executed</div>
+          <div class="kpi-val" id="executed">–</div>
+          <div class="kpi-sub" id="executed-b">stored in target tier</div>
+        </div>
+        <div class="kpi" id="kpi-fail">
+          <div class="kpi-label">Failed</div>
+          <div class="kpi-val" id="failed">–</div>
+          <div class="kpi-sub" id="skipped">0 skipped</div>
+        </div>
+      </div>
+
+      <!-- LIVE ARCHITECTURE DIAGRAM -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Cluster Architecture &amp; Live Activity</h2>
+            <div class="panel-sub" id="topo-sub">NFS gateways connected through JetStream KV to CephFS pools and archive storage</div>
+          </div>
+          <div class="legend-items" id="topo-pills"></div>
+        </div>
+        <div class="topo-body">
+          <svg class="topo-svg" id="topo-svg" viewBox="0 0 1160 440" role="img" aria-label="Cluster architecture diagram"></svg>
+        </div>
+        <div class="topo-legend">
+          <div class="legend-items">
+            <span class="legend-item"><span class="dot round" style="background:var(--green)"></span>Healthy / Online</span>
+            <span class="legend-item"><span class="dot round" style="background:var(--blue)"></span>Active migration</span>
+            <span class="legend-item"><span class="dot round" style="background:var(--amber)"></span>Warm pool disabled</span>
+            <span class="legend-item"><span class="dot round" style="background:var(--red)"></span>Offline / Error</span>
+            <span class="legend-item"><span class="dot round" style="background:var(--violet)"></span>Tape archive flow</span>
+          </div>
+          <div>Hover any gateway or filesystem for details</div>
+        </div>
+      </div>
+
+      <div class="breakdown">
+        <div class="b-item"><span class="b-name"><span class="dot" style="background:var(--teal)"></span>Warm tier</span><span class="b-nums" id="st-warm">–</span></div>
+        <div class="b-item"><span class="b-name"><span class="dot" style="background:var(--blue)"></span>Promoted to hot</span><span class="b-nums" id="st-hot">–</span></div>
+        <div class="b-item"><span class="b-name"><span class="dot" style="background:var(--violet)"></span>Archived to tape</span><span class="b-nums" id="st-tape">–</span></div>
+        <div class="b-item"><span class="b-name"><span class="dot" style="background:var(--amber)"></span>Recall from tape</span><span class="b-nums" id="st-recall">–</span></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Migrations across the gateways</h2>
+            <div class="panel-sub" id="tier-note">Last 24 hours · 15-minute buckets</div>
+          </div>
+          <div class="seg" role="group" aria-label="Chart metric">
+            <button type="button" class="active" data-metric="files">Files</button>
+            <button type="button" data-metric="bytes">Bytes</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="chart-wrap">
+            <svg class="chart-svg" id="tier-chart" viewBox="0 0 960 195" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="chart-legend">
+            <div class="legend-items" id="tier-legend"></div>
+            <div>24h rolling window</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">In progress</h2>
+            <span class="pill blue" id="active-tier-pill">0 active</span>
+          </div>
+          <div class="panel-body flush">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>File</th><th>Target</th><th>Size</th><th>Gateway</th></tr></thead>
+                <tbody id="tier-active"><tr class="empty-row"><td colspan="4">No migrations in progress.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="err-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Failed files</h2>
+            <span class="pill" id="err-pill">0 failed</span>
+          </div>
+          <div class="panel-body flush">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>File</th><th>Target</th><th>Error</th></tr></thead>
+                <tbody id="tier-errors"><tr class="empty-row"><td colspan="3">No failed migrations.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 
-  <h2>Backup</h2>
-  <div class="cards">
-    <div class="card"><div class="k">Trees</div><div class="v" id="trees">–</div><div class="s" id="trees-s"></div></div>
-    <div class="card"><div class="k">Running</div><div class="v" id="bk-running">–</div><div class="s" id="merging"></div></div>
-    <div class="card"><div class="k">Full volume</div><div class="v" id="full-bytes">–</div><div class="s" id="full-n"></div></div>
-    <div class="card"><div class="k">Incremental volume</div><div class="v" id="incr-bytes">–</div><div class="s" id="incr-n"></div></div>
-  </div>
-  <section class="panel">
-    <h2>Backups finished across the gateways</h2>
-    <div class="bars" id="bk-bars"></div>
-    <div class="legend">each bar is 15 minutes, across the last 24 hours</div>
-  </section>
-  <section class="panel">
-    <h2>Running now</h2>
-    <table>
-      <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
-      <tbody id="active"></tbody>
-    </table>
+  <!-- BACKUP -->
+  <section class="view" id="view-backup">
+    <div class="stack">
+      <div id="bk-disabled-banner" class="banner warn" style="display:none">
+        <span>Scheduled HPACK backups are currently turned <strong>off</strong> in this gateway's configuration.</span>
+        <button class="icon-btn" type="button" onclick="setTab('config')">View configuration</button>
+      </div>
+
+      <div class="kpis">
+        <div class="kpi teal">
+          <div class="kpi-label">Trees</div>
+          <div class="kpi-val" id="trees">–</div>
+          <div class="kpi-sub" id="trees-s">with a full archive</div>
+        </div>
+        <div class="kpi blue">
+          <div class="kpi-label">Running</div>
+          <div class="kpi-val" id="bk-running">–</div>
+          <div class="kpi-sub" id="merging">waiting to merge</div>
+        </div>
+        <div class="kpi violet">
+          <div class="kpi-label">Full volume</div>
+          <div class="kpi-val" id="full-bytes">–</div>
+          <div class="kpi-sub" id="full-n">full archives</div>
+        </div>
+        <div class="kpi amber">
+          <div class="kpi-label">Incremental volume</div>
+          <div class="kpi-val" id="incr-bytes">–</div>
+          <div class="kpi-sub" id="incr-n">incrementals kept</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Backups finished across the gateways</h2>
+            <div class="panel-sub" id="bk-note">Last 24 hours · 15-minute buckets</div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="chart-wrap">
+            <svg class="chart-svg" id="bk-chart" viewBox="0 0 960 195" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="chart-legend">
+            <div class="legend-items">
+              <span class="legend-item"><span class="dot" style="background:var(--green)"></span>Full</span>
+              <span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Incremental</span>
+              <span class="legend-item"><span class="dot" style="background:var(--violet)"></span>Merge</span>
+            </div>
+            <div>24h rolling window</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Running now</h2>
+          <span class="pill blue" id="bk-active-pill">0 running</span>
+        </div>
+        <div class="panel-body flush">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
+              <tbody id="active"><tr class="empty-row"><td colspan="3">Nothing is running.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 
-  <section class="panel" id="cfg-panel">
-    <h2>Configuration</h2>
-    <div class="meta" id="cfg-note">Read only. This is the file this gateway loaded. Passwords and the tape token stay off this page.</div>
-    <div id="cfg"></div>
+  <!-- CONFIGURATION -->
+  <section class="view" id="view-config">
+    <div class="stack">
+      <div class="banner">
+        <span><strong>Read-only configuration</strong> loaded by <span class="mono" id="cfg-node">this gateway</span>. Passwords and the tape bearer token are never served here.</span>
+        <span class="pill">read only</span>
+      </div>
+      <div id="cfg" class="stack"></div>
+    </div>
   </section>
 </main>
+
+<div class="tooltip" id="tooltip"></div>
+
 <script>
 const fmt = new Intl.NumberFormat();
-function bytes(n) {
-  if (!n) return "0 B";
-  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return (i === 0 ? fmt.format(v) : v.toFixed(v >= 10 ? 0 : 1)) + " " + u[i];
-}
-function bars(id, points, fail) {
-  const el = document.getElementById(id);
-  const max = Math.max(1, ...points.map(p => p.ok + (fail ? p.fail : 0)));
-  el.innerHTML = points.map(p => {
-    const ok = (p.ok / max) * 100;
-    const bad = fail ? (p.fail / max) * 100 : 0;
-    const when = new Date(p.at * 1000).toLocaleString();
-    return `<i title="${when}: ${p.ok} done${fail ? ", " + p.fail + " failed" : ""}"><b style="height:${ok}%"></b><s style="height:${bad}%"></s></i>`;
-  }).join("");
-}
+let lastStats = null;
+let lastCfg = null;
+let tierMetric = "files";
+
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
 }
-function row(path, kind, owner) {
-  return `<tr><td>${esc(path)}</td><td>${esc(kind)}</td><td>${esc(owner)}</td></tr>`;
+
+function bytes(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? fmt.format(v) : v.toFixed(v >= 10 ? 1 : 2).replace(/\.0+$/, "")) + " " + u[i];
 }
+
+function fmtAgeMs(ms) {
+  if (ms == null) return "offline";
+  if (ms < 1000) return ms + "ms ago";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + "s ago";
+  return Math.round(ms / 60000) + "m ago";
+}
+
+function shortClock(unixSec) {
+  const d = new Date(unixSec * 1000);
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+
+function niceMax(v, isBytes) {
+  if (v <= 0) return isBytes ? 1024 : 4;
+  if (isBytes) {
+    const k = 1024;
+    let unit = 1;
+    while (v / unit >= k) unit *= k;
+    const scaled = v / unit;
+    const step = scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : Math.ceil(scaled / 4) * 4;
+    return step * unit;
+  }
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  const n = v / p;
+  const ceil = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+  return Math.max(4, ceil * p);
+}
+
+/* Tabs */
+function setTab(name) {
+  const valid = ["overview", "backup", "config"];
+  if (!valid.includes(name)) name = "overview";
+  document.querySelectorAll(".tab").forEach(btn => {
+    const on = btn.dataset.tab === name;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.querySelectorAll(".view").forEach(v => {
+    v.classList.toggle("active", v.id === "view-" + name);
+  });
+  if (location.hash !== "#" + name) {
+    history.replaceState(null, "", "#" + name);
+  }
+}
+document.querySelectorAll(".tab").forEach(btn => {
+  btn.addEventListener("click", () => setTab(btn.dataset.tab));
+});
+window.addEventListener("hashchange", () => setTab(location.hash.replace(/^#/, "") || "overview"));
+
+/* Theme */
+const themeBtn = document.getElementById("theme-btn");
+function applyTheme(t) {
+  if (t === "dark") {
+    document.documentElement.setAttribute("data-theme", "dark");
+    themeBtn.textContent = "Light";
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+    themeBtn.textContent = "Dark";
+  }
+  try { localStorage.setItem("ct-theme", t); } catch (_) {}
+}
+applyTheme((() => {
+  try { return localStorage.getItem("ct-theme") || "light"; } catch (_) { return "light"; }
+})());
+themeBtn.addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  applyTheme(cur === "dark" ? "light" : "dark");
+});
+
+/* Metric toggle */
+document.querySelectorAll(".seg button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    tierMetric = btn.dataset.metric;
+    document.querySelectorAll(".seg button").forEach(b => b.classList.toggle("active", b === btn));
+    if (lastStats) renderTierChart(lastStats.timeline || []);
+  });
+});
+
+/* Floating Tooltip */
+const tip = document.getElementById("tooltip");
+function showTip(ev, html) {
+  tip.innerHTML = html;
+  tip.classList.add("show");
+  const pad = 12;
+  const r = tip.getBoundingClientRect();
+  let x = ev.clientX + 14;
+  let y = ev.clientY - r.height - 10;
+  if (x + r.width + pad > window.innerWidth) x = ev.clientX - r.width - 14;
+  if (y < pad) y = ev.clientY + 14;
+  tip.style.left = Math.max(pad, x) + "px";
+  tip.style.top = Math.max(pad, y) + "px";
+}
+function hideTip() { tip.classList.remove("show"); }
+
+function bindTip(el, htmlFn) {
+  el.addEventListener("mouseenter", ev => showTip(ev, htmlFn()));
+  el.addEventListener("mousemove", ev => showTip(ev, htmlFn()));
+  el.addEventListener("mouseleave", hideTip);
+}
+
+/* Parse short node ID from NATS peer URL, e.g. nats://cern-nfs-stateless-01.cern.ch:6222 -> cern-nfs-stateless-01 */
+function peerToNodeID(raw) {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname || raw;
+    return host.split(".")[0];
+  } catch (_) {
+    return raw.replace(/^nats:\/\//, "").split(":")[0].split(".")[0];
+  }
+}
+
+/* Find shared prefix across gateway names so cards stay compact & crisp */
+function compactNames(ids) {
+  if (ids.length < 2) return { prefix: "", short: ids.map(s => s) };
+  let p = ids[0];
+  for (let i = 1; i < ids.length; i++) {
+    while (p && !ids[i].startsWith(p)) p = p.slice(0, -1);
+  }
+  const dash = p.lastIndexOf("-");
+  const cut = dash > 2 ? p.slice(0, dash + 1) : "";
+  if (!cut) return { prefix: "", short: ids.map(s => s) };
+  return {
+    prefix: cut.slice(0, -1),
+    short: ids.map(s => s.slice(cut.length) || s)
+  };
+}
+
+function trunc(s, max) {
+  s = String(s || "");
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+/* =========================================================
+   LIVE ARCHITECTURE DIAGRAM
+   ========================================================= */
+function renderTopology() {
+  const svg = document.getElementById("topo-svg");
+  const s = lastStats;
+  const c = lastCfg;
+  if (!s && !c) return;
+
+  /* 1. Build unified gateway list: configured peers + live heartbeats */
+  const byID = new Map();
+  if (c && c.nats && c.nats.peers && c.nats.peers.length) {
+    c.nats.peers.forEach(p => {
+      const id = peerToNodeID(p);
+      if (id) byID.set(id, { id, live: false, self: id === (s ? s.node : c.node_id), active: 0, max_tasks: (c.gateway && c.gateway.max_tasks) || 2, demand: 0, age_ms: null, peer: p });
+    });
+  }
+  if (s && s.gateway_list) {
+    s.gateway_list.forEach(g => {
+      const prev = byID.get(g.id) || {};
+      byID.set(g.id, Object.assign(prev, g));
+    });
+  }
+  if (byID.size === 0 && (s || c)) {
+    const id = (s && s.node) || (c && c.node_id) || "gateway";
+    byID.set(id, { id, live: true, self: true, active: 0, max_tasks: 2, demand: 0, age_ms: 0 });
+  }
+  const gws = Array.from(byID.values()).sort((a, b) => a.id.localeCompare(b.id));
+  const liveGws = gws.filter(g => g.live).length;
+  const offlineGws = gws.length - liveGws;
+  const activeTierFiles = (s && s.tiering && s.tiering.active) || [];
+  const activeBkFiles = (s && s.backup && s.backup.active) || [];
+
+  /* Active moves grouped by gateway & by filesystem volume */
+  const gwMoves = new Map();
+  const volActive = new Map();
+  let tapeFlow = false;
+  const tapeVols = new Set();
+  activeTierFiles.forEach(f => {
+    if (f.owner) {
+      if (!gwMoves.has(f.owner)) gwMoves.set(f.owner, []);
+      gwMoves.get(f.owner).push(f);
+    }
+    volActive.set(f.vol, (volActive.get(f.vol) || 0) + 1);
+    if (f.target === "archive" || String(f.target).startsWith("recall")) {
+      tapeFlow = true;
+      tapeVols.add(f.vol);
+    }
+  });
+  activeBkFiles.forEach(b => {
+    if (b.owner) {
+      if (!gwMoves.has(b.owner)) gwMoves.set(b.owner, []);
+      gwMoves.get(b.owner).push({ path: b.path, target: "backup:" + b.kind, size: 0 });
+    }
+  });
+
+  /* 2. Build filesystem list */
+  const fss = (c && c.filesystems && c.filesystems.length)
+    ? c.filesystems
+    : [{ path: (c && c.mount) || "/cephfs", hot_pool: "hot_pool", warm_pool: "cold_pool", warm_disabled: false, temp_dir: "", hold_dir: "" }];
+  const byVol = (s && s.tiering && s.tiering.by_vol) || {};
+
+  /* 3. Tape archive tier */
+  const hasTape = !!(c && c.archive && c.archive.endpoint);
+  const bs = (s && s.tiering && s.tiering.by_state) || {};
+  const tapeArchived = bs.archived || 0;
+  const tapeQueued = (bs.archive || 0) + (bs.recall || 0);
+
+  /* Header summary pills */
+  const pills = [];
+  pills.push(offlineGws > 0
+    ? `<span class="pill red">${liveGws}/${gws.length} gateways online</span>`
+    : `<span class="pill on">${liveGws}/${gws.length} gateways online</span>`);
+  const warmOnCount = fss.filter(f => !f.warm_disabled).length;
+  pills.push(`<span class="pill blue">${fss.length} CephFS (${warmOnCount} warm)</span>`);
+  if (activeTierFiles.length > 0) {
+    pills.push(`<span class="pill violet">${activeTierFiles.length} active move${activeTierFiles.length === 1 ? "" : "s"}</span>`);
+  }
+  document.getElementById("topo-pills").innerHTML = pills.join("");
+
+  /* Geometry */
+  const W = 1160;
+  const H = hasTape ? 454 : 368;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+  const { prefix, short } = compactNames(gws.map(g => g.id));
+  const padX = 24;
+  const usableW = W - padX * 2;
+
+  /* Gateway row geometry */
+  const gwGap = gws.length > 6 ? 10 : 14;
+  const gwW = Math.min(180, Math.floor((usableW - gwGap * (gws.length - 1)) / Math.max(1, gws.length)));
+  const gwTotalW = gwW * gws.length + gwGap * (gws.length - 1);
+  const gwStartX = (W - gwTotalW) / 2;
+  const gwY = 26, gwH = 82;
+
+  /* Shared bus geometry */
+  const busY = 148, busH = 38;
+  const busW = Math.min(usableW, Math.max(560, Math.max(gwTotalW, 760)));
+  const busX = (W - busW) / 2;
+
+  /* Filesystem row geometry */
+  const fsGap = 14;
+  const fsW = Math.min(260, Math.floor((usableW - fsGap * (fss.length - 1)) / Math.max(1, fss.length)));
+  const fsTotalW = fsW * fss.length + fsGap * (fss.length - 1);
+  const fsStartX = (W - fsTotalW) / 2;
+  const fsY = 228, fsH = 118;
+
+  /* Tape tier geometry */
+  const tapeY = 384, tapeH = 54, tapeW = Math.min(680, fsTotalW);
+  const tapeX = (W - tapeW) / 2;
+
+  let out = "";
+
+  /* Subtle layer labels */
+  const gwLabel = prefix ? `NFS GATEWAYS · ${prefix}-*` : `NFS GATEWAYS (${gws.length})`;
+  out += `<text x="${padX}" y="15" fill="var(--muted)" font-size="10.5" font-weight="700" letter-spacing="0.07em">${esc(gwLabel)}</text>`;
+  out += `<text x="${padX}" y="${fsY - 9}" fill="var(--muted)" font-size="10.5" font-weight="700" letter-spacing="0.07em">CEPHFS FILESYSTEMS &amp; POOLS</text>`;
+
+  /* ---- Wires: Gateways -> Shared Bus ---- */
+  gws.forEach((g, i) => {
+    const cx = gwStartX + i * (gwW + gwGap) + gwW / 2;
+    const y1 = gwY + gwH;
+    const y2 = busY;
+    const midY = (y1 + y2) / 2;
+    const busy = g.live && ((g.active || 0) > 0 || (gwMoves.get(g.id) || []).length > 0);
+    const tx = Math.max(busX + 26, Math.min(busX + busW - 26, cx));
+    const d = `M ${cx.toFixed(1)} ${y1} C ${cx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${y2}`;
+    if (!g.live) {
+      out += `<path d="${d}" fill="none" stroke="var(--red)" stroke-width="1.6" stroke-dasharray="4 4" opacity="0.65"/>`;
+    } else if (busy) {
+      out += `<path d="${d}" fill="none" stroke="var(--blue)" stroke-width="4" opacity="0.16"/>`;
+      out += `<path class="flow-line" d="${d}" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round"/>`;
+    } else {
+      out += `<path d="${d}" fill="none" stroke="var(--green)" stroke-width="1.5" opacity="0.45"/>`;
+    }
+  });
+
+  /* ---- Wires: Shared Bus -> CephFS Filesystems ---- */
+  fss.forEach((fs, i) => {
+    const cx = fsStartX + i * (fsW + fsGap) + fsW / 2;
+    const y1 = busY + busH;
+    const y2 = fsY;
+    const midY = (y1 + y2) / 2;
+    const vs = byVol[i] || byVol[String(i)] || { queued: 0, running: 0, executed: 0, failed: 0, bytes: 0 };
+    const isActive = (vs.running || 0) > 0 || (volActive.get(i) || 0) > 0;
+    const hasErr = (vs.failed || 0) > 0;
+    const sx = Math.max(busX + 34, Math.min(busX + busW - 34, cx));
+    const d = `M ${sx.toFixed(1)} ${y1} C ${sx.toFixed(1)} ${midY}, ${cx.toFixed(1)} ${midY}, ${cx.toFixed(1)} ${y2}`;
+    if (isActive) {
+      out += `<path d="${d}" fill="none" stroke="var(--blue)" stroke-width="4.5" opacity="0.16"/>`;
+      out += `<path class="flow-line" d="${d}" fill="none" stroke="var(--blue)" stroke-width="2.4" stroke-linecap="round"/>`;
+    } else if (hasErr) {
+      out += `<path d="${d}" fill="none" stroke="var(--red)" stroke-width="1.8" opacity="0.7"/>`;
+    } else {
+      out += `<path d="${d}" fill="none" stroke="var(--green)" stroke-width="1.5" opacity="0.42"/>`;
+    }
+  });
+
+  /* ---- Wires: CephFS -> Tape Archive ---- */
+  if (hasTape) {
+    fss.forEach((fs, i) => {
+      const cx = fsStartX + i * (fsW + fsGap) + fsW / 2;
+      const y1 = fsY + fsH;
+      const y2 = tapeY;
+      const midY = (y1 + y2) / 2;
+      const tx = Math.max(tapeX + 40, Math.min(tapeX + tapeW - 40, cx));
+      const d = `M ${cx.toFixed(1)} ${y1} C ${cx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${y2}`;
+      if (tapeVols.has(i)) {
+        out += `<path d="${d}" fill="none" stroke="var(--violet)" stroke-width="4.5" opacity="0.18"/>`;
+        out += `<path class="flow-line" d="${d}" fill="none" stroke="var(--violet)" stroke-width="2.4" stroke-linecap="round"/>`;
+      } else {
+        out += `<path d="${d}" fill="none" stroke="var(--wire)" stroke-width="1.2" stroke-dasharray="3 4" opacity="0.75"/>`;
+      }
+    });
+  }
+
+  /* ---- Shared Export & NATS JetStream Bus ---- */
+  const busColor = liveGws === 0 ? "var(--red)" : (offlineGws > 0 ? "var(--amber)" : "var(--green)");
+  const exportPath = (c && c.mount) || "/cern/home";
+  const clusterName = (c && c.nats && c.nats.cluster_name) || "jetstream";
+  const tlsText = (c && c.nats && c.nats.tls) ? "mTLS" : "local";
+  out += `<g class="topo-node" data-kind="bus">
+    <rect class="node-box" x="${busX}" y="${busY}" width="${busW}" height="${busH}" rx="11" fill="var(--surface)" stroke="${busColor}" stroke-width="1.5"/>
+    <circle cx="${busX + 18}" cy="${busY + busH / 2}" r="4.5" fill="${busColor}"/>
+    ${liveGws > 0 ? `<circle class="live-halo" cx="${busX + 18}" cy="${busY + busH / 2}" r="4.5" fill="${busColor}"/>` : ""}
+    <text x="${busX + 32}" y="${busY + 23}" fill="var(--ink)" font-size="12.5" font-weight="650">NATS JetStream KV</text>
+    <text x="${busX + 162}" y="${busY + 23}" fill="var(--muted)" font-size="11.5" font-family="var(--mono)">${esc(clusterName)} · ${esc(tlsText)} · export ${esc(exportPath)}</text>
+    <text x="${busX + busW - 16}" y="${busY + 23}" text-anchor="end" fill="${activeTierFiles.length ? "var(--blue)" : "var(--muted)"}" font-size="11.5" font-weight="650" font-family="var(--mono)">${activeTierFiles.length ? `${activeTierFiles.length} moving · ${s.tiering.queued} queued` : `${s ? s.tiering.queued : 0} queued · idle`}</text>
+  </g>`;
+
+  /* ---- Gateway Nodes ---- */
+  gws.forEach((g, i) => {
+    const x = gwStartX + i * (gwW + gwGap);
+    const gwJobs = gwMoves.get(g.id) || [];
+    const busy = g.live && ((g.active || 0) > 0 || gwJobs.length > 0);
+    const stroke = !g.live ? "var(--red)" : (busy ? "var(--blue)" : "var(--green)");
+    const dotCol = !g.live ? "var(--red)" : (busy ? "var(--blue)" : "var(--green)");
+    const tint = !g.live ? "var(--red-bg)" : (busy ? "var(--blue-bg)" : "var(--surface)");
+    const cap = g.max_tasks || 1;
+    const loadPct = Math.min(1, (g.active || 0) / cap);
+    const barW = gwW - 24;
+    const label = short[i] || g.id;
+    const statusTxt = !g.live
+      ? "OFFLINE"
+      : ((g.active || 0) > 0 ? `${g.active}/${g.max_tasks} active` : (gwJobs.length ? "backup" : "idle"));
+
+    out += `<g class="topo-node" data-kind="gw" data-idx="${i}">
+      <rect class="node-box" x="${x}" y="${gwY}" width="${gwW}" height="${gwH}" rx="10" fill="${tint}" stroke="${stroke}" stroke-width="${g.self || busy || !g.live ? "1.8" : "1.3"}"/>
+      <rect x="${x + 1}" y="${gwY + 1}" width="${gwW - 2}" height="4" rx="2" fill="${stroke}"/>
+      <circle cx="${x + 15}" cy="${gwY + 23}" r="4.5" fill="${dotCol}"/>
+      ${busy ? `<circle class="live-halo" cx="${x + 15}" cy="${gwY + 23}" r="4.5" fill="${dotCol}"/>` : ""}
+      <text x="${x + 26}" y="${gwY + 27}" fill="var(--ink)" font-size="13" font-weight="700" font-family="var(--mono)">${esc(trunc(label, Math.max(6, Math.floor((gwW - 36) / 8))))}</text>
+      ${g.self ? `<rect x="${x + gwW - 36}" y="${gwY + 14}" width="26" height="16" rx="8" fill="var(--green-bg)" stroke="var(--green-bd)"/><text x="${x + gwW - 23}" y="${gwY + 25}" text-anchor="middle" fill="var(--green-ink)" font-size="9.5" font-weight="700">ME</text>` : ""}
+      <rect x="${x + 12}" y="${gwY + 41}" width="${barW}" height="6" rx="3" fill="var(--line)"/>
+      ${g.live && loadPct > 0 ? `<rect x="${x + 12}" y="${gwY + 41}" width="${Math.max(8, Math.round(barW * loadPct))}" height="6" rx="3" fill="var(--blue)"/>` : ""}
+      <text x="${x + 12}" y="${gwY + 67}" fill="${!g.live ? "var(--red-ink)" : (busy ? "var(--blue)" : "var(--muted)")}" font-size="11" font-weight="${!g.live || busy ? "700" : "500"}" font-family="var(--mono)">${esc(statusTxt)}</text>
+      <text x="${x + gwW - 12}" y="${gwY + 67}" text-anchor="end" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${g.live ? (g.demand ? g.demand + "q" : fmtAgeMs(g.age_ms).replace(" ago", "")) : ""}</text>
+    </g>`;
+  });
+
+  /* ---- CephFS Filesystem Nodes ---- */
+  fss.forEach((fs, i) => {
+    const x = fsStartX + i * (fsW + fsGap);
+    const vs = byVol[i] || byVol[String(i)] || { queued: 0, running: 0, executed: 0, failed: 0, bytes: 0 };
+    const isActive = (vs.running || 0) > 0 || (volActive.get(i) || 0) > 0;
+    const hasErr = (vs.failed || 0) > 0;
+    const stroke = hasErr ? "var(--red)" : (isActive ? "var(--blue)" : "var(--green)");
+    const dotCol = hasErr ? "var(--red)" : (isActive ? "var(--blue)" : "var(--green)");
+    const badgeTxt = hasErr ? `${vs.failed} err` : (isActive ? `${vs.running || volActive.get(i)} active` : "ok");
+    const badgeFill = hasErr ? "var(--red-bg)" : (isActive ? "var(--blue-bg)" : "var(--green-bg)");
+    const badgeInk = hasErr ? "var(--red-ink)" : (isActive ? "var(--blue)" : "var(--green-ink)");
+    const badgeW = Math.max(36, badgeTxt.length * 6.8 + 12);
+    const maxPoolChars = Math.max(10, Math.floor((fsW - 84) / 6.7));
+    const innerW = fsW - 22;
+
+    out += `<g class="topo-node" data-kind="fs" data-idx="${i}">
+      <rect class="node-box" x="${x}" y="${fsY}" width="${fsW}" height="${fsH}" rx="11" fill="var(--surface)" stroke="${stroke}" stroke-width="${hasErr || isActive ? "1.8" : "1.3"}"/>
+      <rect x="${x + 1}" y="${fsY + 1}" width="${fsW - 2}" height="4" rx="2" fill="${stroke}"/>
+      <circle cx="${x + 16}" cy="${fsY + 23}" r="4.5" fill="${dotCol}"/>
+      ${isActive ? `<circle class="live-halo" cx="${x + 16}" cy="${fsY + 23}" r="4.5" fill="${dotCol}"/>` : ""}
+      <text x="${x + 28}" y="${fsY + 27}" fill="var(--ink)" font-size="13.5" font-weight="700" font-family="var(--mono)">${esc(trunc(fs.path, 14))}</text>
+      <rect x="${x + fsW - badgeW - 10}" y="${fsY + 14}" width="${badgeW}" height="18" rx="9" fill="${badgeFill}"/>
+      <text x="${x + fsW - badgeW / 2 - 10}" y="${fsY + 26}" text-anchor="middle" fill="${badgeInk}" font-size="10" font-weight="700" font-family="var(--mono)">${esc(badgeTxt)}</text>
+
+      <!-- Hot pool row -->
+      <rect x="${x + 11}" y="${fsY + 39}" width="${innerW}" height="24" rx="6" fill="var(--blue-bg)" stroke="var(--blue-bd)" stroke-width="0.9"/>
+      <text x="${x + 19}" y="${fsY + 55}" fill="var(--blue)" font-size="9.5" font-weight="700" letter-spacing="0.04em">HOT</text>
+      <text x="${x + 58}" y="${fsY + 55}" fill="var(--ink)" font-size="11" font-family="var(--mono)">${esc(trunc(fs.hot_pool || "—", maxPoolChars))}</text>
+
+      <!-- Warm pool row -->
+      <rect x="${x + 11}" y="${fsY + 68}" width="${innerW}" height="24" rx="6" fill="${fs.warm_disabled ? "var(--amber-bg)" : "var(--green-bg)"}" stroke="${fs.warm_disabled ? "var(--amber-bd)" : "var(--green-bd)"}" stroke-width="0.9"/>
+      <text x="${x + 19}" y="${fsY + 84}" fill="${fs.warm_disabled ? "var(--amber)" : "var(--green-ink)"}" font-size="9.5" font-weight="700" letter-spacing="0.04em">WARM</text>
+      <text x="${x + 58}" y="${fsY + 84}" fill="${fs.warm_disabled ? "var(--amber)" : "var(--ink)"}" font-size="11" font-weight="${fs.warm_disabled ? "650" : "400"}" font-family="var(--mono)">${esc(fs.warm_disabled ? "disabled" : trunc(fs.warm_pool, maxPoolChars))}</text>
+
+      <!-- Footer stats -->
+      <text x="${x + 12}" y="${fsY + 109}" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${fmt.format(vs.executed || 0)} done · ${fmt.format(vs.queued || 0)} q</text>
+      <text x="${x + fsW - 12}" y="${fsY + 109}" text-anchor="end" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${vs.bytes ? bytes(vs.bytes) : "—"}</text>
+    </g>`;
+  });
+
+  /* ---- Cold / Tape Archive Node ---- */
+  if (hasTape) {
+    const polOn = !!(c.policy && c.policy.archive_enabled);
+    const stroke = tapeFlow ? "var(--violet)" : (polOn ? "var(--violet-bd)" : "var(--line-2)");
+    const endpoint = c.archive.endpoint + (c.archive.prefix || "");
+    out += `<g class="topo-node" data-kind="tape">
+      <rect class="node-box" x="${tapeX}" y="${tapeY}" width="${tapeW}" height="${tapeH}" rx="11" fill="${tapeFlow ? "var(--violet-bg)" : "var(--surface)"}" stroke="${stroke}" stroke-width="${tapeFlow ? "1.8" : "1.3"}"/>
+      <circle cx="${tapeX + 20}" cy="${tapeY + tapeH / 2}" r="5" fill="var(--violet)"/>
+      ${tapeFlow ? `<circle class="live-halo" cx="${tapeX + 20}" cy="${tapeY + tapeH / 2}" r="5" fill="var(--violet)"/>` : ""}
+      <text x="${tapeX + 35}" y="${tapeY + 24}" fill="var(--ink)" font-size="13" font-weight="700">Cold Archive (Tape / XRootD)</text>
+      <text x="${tapeX + 35}" y="${tapeY + 41}" fill="var(--muted)" font-size="11" font-family="var(--mono)">${esc(trunc(endpoint, 58))}</text>
+      <text x="${tapeX + tapeW - 16}" y="${tapeY + 24}" text-anchor="end" fill="var(--violet)" font-size="11" font-weight="700" font-family="var(--mono)">${polOn ? "POLICY ON" : "MANUAL ONLY"}</text>
+      <text x="${tapeX + tapeW - 16}" y="${tapeY + 41}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--mono)">${fmt.format(tapeArchived)} archived · ${fmt.format(tapeQueued)} queued</text>
+    </g>`;
+  }
+
+  svg.innerHTML = out;
+
+  /* Bind rich tooltips to SVG nodes */
+  svg.querySelectorAll(".topo-node").forEach(el => {
+    const kind = el.dataset.kind;
+    if (kind === "gw") {
+      const g = gws[Number(el.dataset.idx)];
+      bindTip(el, () => {
+        const moves = gwMoves.get(g.id) || [];
+        let html = `<div class="tt-title">${esc(g.id)}${g.self ? " (this gateway)" : ""}</div>`;
+        html += `<div class="tt-sub">${g.live ? "Online · heartbeat " + esc(fmtAgeMs(g.age_ms)) : "Offline · no recent heartbeat"}</div>`;
+        html += `<div class="tt-row"><span>Workers</span><strong>${g.active || 0} / ${g.max_tasks || 0}</strong></div>`;
+        html += `<div class="tt-row"><span>Local queue demand</span><strong>${g.demand || 0}</strong></div>`;
+        if (moves.length) {
+          html += `<div style="margin-top:5px;border-top:1px solid rgba(148,163,184,0.3);padding-top:4px">`;
+          moves.slice(0, 3).forEach(m => {
+            html += `<div style="font-family:var(--mono);font-size:11px">→ ${esc(trunc(m.path, 38))}</div>`;
+          });
+          html += `</div>`;
+        }
+        return html;
+      });
+    } else if (kind === "fs") {
+      const idx = Number(el.dataset.idx);
+      const fs = fss[idx];
+      const vs = byVol[idx] || byVol[String(idx)] || {};
+      bindTip(el, () => `<div class="tt-title">${esc(fs.path)}</div>` +
+        `<div class="tt-row"><span>Hot pool (NVMe)</span><strong>${esc(fs.hot_pool || "—")}</strong></div>` +
+        `<div class="tt-row"><span>Warm pool (HDD)</span><strong>${fs.warm_disabled ? "disabled" : esc(fs.warm_pool)}</strong></div>` +
+        `<div class="tt-row"><span>Queued / Running</span><strong>${fmt.format(vs.queued || 0)} / ${fmt.format(vs.running || 0)}</strong></div>` +
+        `<div class="tt-row"><span>Completed / Failed</span><strong>${fmt.format(vs.executed || 0)} / ${fmt.format(vs.failed || 0)}</strong></div>` +
+        `<div class="tt-row"><span>Stored in target tier</span><strong>${bytes(vs.bytes || 0)}</strong></div>`);
+    } else if (kind === "bus") {
+      bindTip(el, () => `<div class="tt-title">NATS JetStream Cluster</div>` +
+        `<div class="tt-row"><span>Gateways live</span><strong>${liveGws} / ${gws.length}</strong></div>` +
+        `<div class="tt-row"><span>Export root</span><strong>${esc(exportPath)}</strong></div>` +
+        `<div class="tt-row"><span>Transport</span><strong>${esc(tlsText)}</strong></div>`);
+    } else if (kind === "tape" && c) {
+      bindTip(el, () => `<div class="tt-title">Cold Archive (XRootD / CTA)</div>` +
+        `<div class="tt-sub">${esc(c.archive.endpoint)}${esc(c.archive.prefix || "")}</div>` +
+        `<div class="tt-row"><span>Checksum</span><strong>${esc(c.archive.checksum || "—")}</strong></div>` +
+        `<div class="tt-row"><span>Bearer token</span><strong>${c.archive.token_set ? "configured" : "not set"}</strong></div>` +
+        `<div class="tt-row"><span>Archived / Queued</span><strong>${fmt.format(tapeArchived)} / ${fmt.format(tapeQueued)}</strong></div>`);
+    }
+  });
+}
+
+/* =========================================================
+   24-HOUR SVG TIMELINE CHARTS
+   ========================================================= */
+function drawChart(svgId, points, series, opts) {
+  const svg = document.getElementById(svgId);
+  const W = 960, H = 195;
+  const padL = opts.isBytes ? 64 : 42, padR = 12, padT = 14, padB = 26;
+  const cw = W - padL - padR;
+  const ch = H - padT - padB;
+  const n = points.length || 1;
+  const totals = points.map(p => series.reduce((a, s) => a + (s.val(p) || 0), 0));
+  const rawMax = Math.max(0, ...totals);
+  const max = niceMax(rawMax, opts.isBytes);
+
+  let out = "";
+  const ticks = 4;
+  for (let i = 0; i <= ticks; i++) {
+    const frac = i / ticks;
+    const y = padT + ch - frac * ch;
+    const val = max * frac;
+    const label = opts.isBytes ? bytes(val) : fmt.format(Math.round(val));
+    out += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--grid)" stroke-width="1" ${i === 0 ? "" : 'stroke-dasharray="3 3"'}/>`;
+    out += `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--mono)">${esc(label)}</text>`;
+  }
+
+  if (points.length) {
+    const step = cw / n;
+    const bw = Math.max(2, step - 2.2);
+    for (let i = 0; i < n; i++) {
+      const p = points[i];
+      const x = padL + i * step + (step - bw) / 2;
+      let yCur = padT + ch;
+      for (const s of series) {
+        const v = s.val(p) || 0;
+        if (v <= 0) continue;
+        const h = Math.max(2, (v / max) * ch);
+        yCur -= h;
+        out += `<rect x="${x.toFixed(2)}" y="${yCur.toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" rx="2" fill="${s.color}"/>`;
+      }
+      out += `<rect class="hit" data-idx="${i}" x="${(padL + i * step).toFixed(2)}" y="${padT}" width="${step.toFixed(2)}" height="${ch}" fill="transparent"/>`;
+    }
+
+    const xTicks = [0, Math.floor(n * 0.25), Math.floor(n * 0.5), Math.floor(n * 0.75), n - 1];
+    xTicks.forEach((idx, k) => {
+      const p = points[idx];
+      if (!p) return;
+      const x = padL + idx * step + step / 2;
+      const anchor = k === 0 ? "start" : k === xTicks.length - 1 ? "end" : "middle";
+      const lbl = k === xTicks.length - 1 ? "Now" : shortClock(p.at);
+      out += `<text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" fill="var(--muted)" font-size="11" font-family="var(--mono)">${esc(lbl)}</text>`;
+    });
+  }
+
+  if (rawMax === 0) {
+    out += `<text x="${(padL + cw / 2).toFixed(1)}" y="${(padT + ch / 2 + 4).toFixed(1)}" text-anchor="middle" fill="var(--muted)" font-size="13">${esc(opts.emptyText)}</text>`;
+  }
+
+  svg.innerHTML = out;
+  svg.querySelectorAll(".hit").forEach(el => {
+    const p = points[Number(el.dataset.idx)];
+    el.addEventListener("mouseenter", ev => { el.setAttribute("fill", "var(--bar-hover)"); showTip(ev, opts.tip(p)); });
+    el.addEventListener("mousemove", ev => showTip(ev, opts.tip(p)));
+    el.addEventListener("mouseleave", () => { el.setAttribute("fill", "transparent"); hideTip(); });
+  });
+}
+
+function renderTierChart(points) {
+  const isBytes = tierMetric === "bytes";
+  const done = points.reduce((n, p) => n + (p.ok || 0), 0);
+  const bad = points.reduce((n, p) => n + (p.fail || 0), 0);
+  const moved = points.reduce((n, p) => n + (p.bytes || 0), 0);
+  document.getElementById("tier-note").textContent =
+    `${fmt.format(done)} finished · ${fmt.format(bad)} failed · ${bytes(moved)} moved in the last 24h`;
+
+  document.getElementById("tier-legend").innerHTML = isBytes
+    ? `<span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Bytes migrated</span>`
+    : `<span class="legend-item"><span class="dot" style="background:var(--green)"></span>Finished</span>
+       <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed</span>`;
+
+  const series = isBytes
+    ? [{ color: "var(--blue)", val: p => p.bytes }]
+    : [
+        { color: "var(--green)", val: p => p.ok },
+        { color: "var(--red)", val: p => p.fail }
+      ];
+  drawChart("tier-chart", points, series, {
+    isBytes,
+    emptyText: "No migrations recorded in the last 24 hours",
+    tip: p => `<div class="tt-title">${shortClock(p.at)} – ${shortClock(p.at + 900)}</div>` +
+      `<div class="tt-row"><span>Finished</span><strong>${fmt.format(p.ok || 0)}</strong></div>` +
+      `<div class="tt-row"><span>Failed</span><strong>${fmt.format(p.fail || 0)}</strong></div>` +
+      `<div class="tt-row"><span>Moved</span><strong>${bytes(p.bytes || 0)}</strong></div>`
+  });
+}
+
+function renderBackupChart(points) {
+  const total = points.reduce((n, p) => n + (p.ok || 0), 0);
+  const vol = points.reduce((n, p) => n + (p.bytes || 0), 0);
+  document.getElementById("bk-note").textContent =
+    `${fmt.format(total)} backups finished · ${bytes(vol)} archived in the last 24h`;
+  const series = [
+    { color: "var(--green)", val: p => p.full || 0 },
+    { color: "var(--blue)", val: p => p.incr || (p.ok && !p.full && !p.merge ? p.ok : 0) },
+    { color: "var(--violet)", val: p => p.merge || 0 }
+  ];
+  drawChart("bk-chart", points, series, {
+    isBytes: false,
+    emptyText: "No backups recorded in the last 24 hours",
+    tip: p => `<div class="tt-title">${shortClock(p.at)} – ${shortClock(p.at + 900)}</div>` +
+      `<div class="tt-row"><span>Full / Incr / Merge</span><strong>${fmt.format(p.full || 0)} / ${fmt.format(p.incr || 0)} / ${fmt.format(p.merge || 0)}</strong></div>` +
+      `<div class="tt-row"><span>Volume</span><strong>${bytes(p.bytes || 0)}</strong></div>`
+  });
+}
+
+function targetPill(t) {
+  const s = String(t || "cold");
+  if (s === "hot") return `<span class="pill blue">hot</span>`;
+  if (s === "archive") return `<span class="pill violet">tape</span>`;
+  if (s.startsWith("recall")) return `<span class="pill on">${esc(s)}</span>`;
+  return `<span class="pill off">warm</span>`;
+}
+
 async function tick() {
-  const res = await fetch("/api/stats");
-  if (!res.ok) return;
-  const s = await res.json();
-  document.getElementById("meta").textContent =
-    s.node + " · " + s.gateways + " gateways live · " + new Date(s.now).toLocaleTimeString();
-  document.getElementById("queued").textContent = fmt.format(s.tiering.queued);
-  document.getElementById("queued-b").textContent = bytes(s.tiering.bytes_queued) + " waiting";
-  document.getElementById("running").textContent = fmt.format(s.tiering.running);
-  document.getElementById("executed").textContent = fmt.format(s.tiering.executed);
-  document.getElementById("executed-b").textContent = bytes(s.tiering.bytes_executed) + " stored in the new tier";
-  document.getElementById("failed").textContent = fmt.format(s.tiering.failed);
-  document.getElementById("skipped").textContent = fmt.format(s.tiering.skipped) + " skipped";
-  const done = s.timeline.reduce((n, p) => n + p.ok, 0);
-  const bad = s.timeline.reduce((n, p) => n + p.fail, 0);
-  document.getElementById("tier-note").textContent = " · " + fmt.format(done) + " finished, " + fmt.format(bad) + " failed in this window";
-  bars("tier-bars", s.timeline, true);
-  document.getElementById("trees").textContent = fmt.format(s.backup.trees);
-  document.getElementById("trees-s").textContent = fmt.format(s.backup.full) + " with a full archive";
-  document.getElementById("bk-running").textContent = fmt.format(s.backup.running);
-  document.getElementById("merging").textContent = fmt.format(s.backup.merging) + " waiting to merge";
-  document.getElementById("full-bytes").textContent = bytes(s.backup.full_bytes);
-  document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " full archives";
-  document.getElementById("incr-bytes").textContent = bytes(s.backup.incremental_bytes);
-  document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " incrementals kept";
-  bars("bk-bars", s.backup_timeline, false);
-  const body = document.getElementById("active");
-  const rows = s.backup.active || [];
-  body.innerHTML = rows.length ? rows.map(r => row(r.path, r.kind, r.owner)).join("") : `<tr><td class="empty" colspan="3">Nothing is running.</td></tr>`;
+  const errBox = document.getElementById("conn-err");
+  try {
+    const res = await fetch("/api/stats", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const s = await res.json();
+    lastStats = s;
+    errBox.style.display = "none";
+
+    document.getElementById("node-tag").textContent = s.node || "gateway";
+    document.getElementById("cfg-node").textContent = s.node || "this gateway";
+    const expectedGws = Math.max(
+      (s.gateway_list || []).length,
+      (lastCfg && lastCfg.nats && lastCfg.nats.peers ? lastCfg.nats.peers.length : 0)
+    );
+    document.getElementById("gw-summary").textContent = expectedGws
+      ? `${s.gateways}/${expectedGws} gateways live`
+      : `${s.gateways} gateways live`;
+    document.getElementById("clock").textContent = new Date(s.now).toLocaleTimeString();
+    const pulse = document.getElementById("pulse");
+    pulse.className = "pulse" + (s.gateways === 0 ? " bad" : (expectedGws && s.gateways < expectedGws ? " warn" : ""));
+
+    document.getElementById("queued").textContent = fmt.format(s.tiering.queued);
+    document.getElementById("queued-b").textContent = bytes(s.tiering.bytes_queued) + " waiting";
+    document.getElementById("running").textContent = fmt.format(s.tiering.running);
+    const busyGws = (s.gateway_list || []).filter(g => g.live && g.active > 0).length;
+    document.getElementById("running-s").textContent = busyGws
+      ? `active across ${busyGws} gateway${busyGws === 1 ? "" : "s"}`
+      : "claimed or copying";
+    document.getElementById("executed").textContent = fmt.format(s.tiering.executed);
+    document.getElementById("executed-b").textContent = bytes(s.tiering.bytes_executed) + " stored in target tier";
+    document.getElementById("failed").textContent = fmt.format(s.tiering.failed);
+    document.getElementById("skipped").textContent = fmt.format(s.tiering.skipped) + " skipped";
+    document.getElementById("kpi-fail").className = "kpi" + (s.tiering.failed > 0 ? " red" : "");
+
+    const tabErr = document.getElementById("tab-err");
+    tabErr.style.display = s.tiering.failed > 0 ? "" : "none";
+    tabErr.textContent = fmt.format(s.tiering.failed);
+
+    const bs = s.tiering.by_state || {};
+    document.getElementById("st-warm").innerHTML = `${fmt.format(bs.cold || 0)}<span class="b-sub">done · ${fmt.format(bs.hot || 0)} q</span>`;
+    document.getElementById("st-hot").innerHTML = `${fmt.format(bs.promoted || 0)}<span class="b-sub">done · ${fmt.format(bs.promote || 0)} q</span>`;
+    document.getElementById("st-tape").innerHTML = `${fmt.format(bs.archived || 0)}<span class="b-sub">done · ${fmt.format(bs.archive || 0)} q</span>`;
+    document.getElementById("st-recall").innerHTML = `${fmt.format(bs.recall || 0)}<span class="b-sub">queued</span>`;
+
+    renderTopology();
+    renderTierChart(s.timeline || []);
+
+    const activeTier = s.tiering.active || [];
+    document.getElementById("active-tier-pill").textContent = `${activeTier.length} active`;
+    document.getElementById("tier-active").innerHTML = activeTier.length
+      ? activeTier.map(f => `<tr>
+          <td class="path-cell">${esc(f.path)}</td>
+          <td>${targetPill(f.target)}</td>
+          <td class="num">${bytes(f.size)}</td>
+          <td class="mono nowrap">${esc(f.owner || "—")}</td>
+        </tr>`).join("")
+      : `<tr class="empty-row"><td colspan="4">No migrations in progress.</td></tr>`;
+
+    const errs = s.tiering.errors || [];
+    const errPill = document.getElementById("err-pill");
+    errPill.textContent = `${s.tiering.failed} failed`;
+    errPill.className = "pill" + (s.tiering.failed > 0 ? " red" : "");
+    document.getElementById("err-panel").className = "panel" + (s.tiering.failed > 0 ? " danger" : "");
+    document.getElementById("tier-errors").innerHTML = errs.length
+      ? errs.map(f => `<tr>
+          <td class="path-cell">${esc(f.path)}</td>
+          <td>${targetPill(f.target)}</td>
+          <td class="err-text">${esc(f.error || "unknown error")}</td>
+        </tr>`).join("")
+      : `<tr class="empty-row"><td colspan="3">No failed migrations.</td></tr>`;
+
+    /* Backup */
+    document.getElementById("trees").textContent = fmt.format(s.backup.trees);
+    document.getElementById("trees-s").textContent = fmt.format(s.backup.full) + " with a full archive";
+    document.getElementById("bk-running").textContent = fmt.format(s.backup.running);
+    document.getElementById("merging").textContent = fmt.format(s.backup.merging) + " waiting to merge";
+    document.getElementById("full-bytes").textContent = bytes(s.backup.full_bytes);
+    document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " full archives";
+    document.getElementById("incr-bytes").textContent = bytes(s.backup.incremental_bytes);
+    document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " incrementals kept";
+    const tabBk = document.getElementById("tab-bk");
+    tabBk.style.display = s.backup.running > 0 ? "" : "none";
+    tabBk.textContent = fmt.format(s.backup.running);
+    renderBackupChart(s.backup_timeline || []);
+
+    const bkRows = s.backup.active || [];
+    document.getElementById("bk-active-pill").textContent = `${bkRows.length} running`;
+    document.getElementById("active").innerHTML = bkRows.length
+      ? bkRows.map(r => `<tr>
+          <td class="path-cell">${esc(r.path)}</td>
+          <td><span class="pill blue">${esc(r.kind)}</span></td>
+          <td class="mono nowrap">${esc(r.owner)}</td>
+        </tr>`).join("")
+      : `<tr class="empty-row"><td colspan="3">Nothing is running.</td></tr>`;
+  } catch (err) {
+    document.getElementById("pulse").className = "pulse bad";
+    errBox.style.display = "flex";
+    errBox.textContent = "Could not load /api/stats (" + err.message + "). Retrying automatically…";
+  }
 }
-function flag(on) {
-  return on ? `<span class="on">on</span>` : `<span class="off">off</span>`;
+
+/* Configuration rendering */
+function flagPill(on, onText = "on", offText = "off") {
+  return on ? `<span class="pill on">${esc(onText)}</span>` : `<span class="pill off">${esc(offText)}</span>`;
 }
-function list(xs, empty) {
-  if (!xs || !xs.length) return esc(empty);
-  return xs.map(esc).join(", ");
+function chips(xs, emptyText) {
+  if (!xs || !xs.length) return `<span style="color:var(--muted)">${esc(emptyText)}</span>`;
+  return `<div class="chips">${xs.map(x => `<span class="chip">${esc(x)}</span>`).join("")}</div>`;
 }
-function age(s) { return s ? esc(s) : "off"; }
-function rateBytes(n) { return n ? bytes(n) + "/s" : "unlimited"; }
-function rateFiles(n) { return n ? fmt.format(n) + "/s" : "unlimited"; }
+function age(s) { return s ? `<span class="mono">${esc(s)}</span>` : `<span style="color:var(--muted)">off</span>`; }
+function rateBytes(n) { return n ? `<span class="mono">${bytes(n)}/s</span>` : `<span style="color:var(--muted)">unlimited</span>`; }
+function rateFiles(n) { return n ? `<span class="mono">${fmt.format(n)}/s</span>` : `<span style="color:var(--muted)">unlimited</span>`; }
 function kv(rows) {
   return `<dl class="kv">` + rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("") + `</dl>`;
 }
+
 function renderConfig(c) {
+  lastCfg = c;
   const p = c.policy;
-  const files = (c.filesystems || []).map(fs => `<tr class="${fs.warm_disabled ? "hotonly" : "warm"}">
-    <td>${esc(fs.path)}</td>
-    <td>${esc(fs.hot_pool)}</td>
-    <td>${fs.warm_disabled ? `<span class="off">disabled</span>` : esc(fs.warm_pool)}</td>
-    <td class="sub">${esc(fs.temp_dir)}<br>${esc(fs.hold_dir)}</td>
+  document.getElementById("cfg-node").textContent = c.node_id || "this gateway";
+  document.getElementById("bk-disabled-banner").style.display = c.backup && !c.backup.enabled ? "flex" : "none";
+
+  const fsRows = (c.filesystems || []).map(fs => `<tr class="${fs.warm_disabled ? "fs-off" : "fs-warm"}">
+    <td class="mono nowrap" style="font-weight:600">${esc(fs.path)}</td>
+    <td><span class="pill blue mono">${esc(fs.hot_pool || "—")}</span></td>
+    <td>${fs.warm_disabled ? `<span class="pill off">disabled</span>` : `<span class="pill on mono">${esc(fs.warm_pool)}</span>`}</td>
+    <td class="sub-path">${esc(fs.temp_dir)}<br>${esc(fs.hold_dir)}</td>
   </tr>`).join("");
-  const scope = p.whole_mount ? esc("whole mount") : list(p.prefixes, "whole mount");
-  const tapeScope = list(p.archive_prefixes, "any path");
+
+  const scope = p.whole_mount
+    ? `<span class="pill on">whole mount (/)</span>`
+    : chips(p.prefixes, "whole mount");
+
   const peers = (c.nats.peers || []).length
-    ? `<ul class="peers">${c.nats.peers.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`
-    : esc("none");
+    ? `<ul class="peer-list">${c.nats.peers.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`
+    : `<span style="color:var(--muted)">none (single node)</span>`;
+
   document.getElementById("cfg").innerHTML = `
-    <h3>Filesystems</h3>
-    <table>
-      <thead><tr><th>Mount</th><th>Hot pool</th><th>Warm pool</th><th>Scratch</th></tr></thead>
-      <tbody>${files || `<tr><td class="empty" colspan="4">No mount is configured.</td></tr>`}</tbody>
-    </table>
-    <div class="cols">
-      <div>
-        <h3>Disk policy</h3>
-        ${kv([
-          ["Export", esc(c.mount)],
-          ["Scope", scope],
-          ["Stays hot", list(p.hot_extensions, "none")],
-          ["Cold names", list(p.cold_extensions, "any extension")],
-          ["On close", p.realtime_min_bytes ? bytes(p.realtime_min_bytes) + " and larger" : "the floor, " + bytes(c.min_size)],
-          ["Fullness", p.fullness_percent ? esc(p.fullness_percent + "% · " + bytes(p.fullness_min_bytes) + " and larger") : "off"],
-          ["Offline walk", flag(p.offline_enabled)],
-          ["Walk every", age(p.offline_interval)],
-          ["Offline size", p.offline_min_bytes ? bytes(p.offline_min_bytes) + " and larger" : "the floor, " + bytes(c.min_size)],
-          ["Access age", age(p.offline_access_age)],
-          ["Modify age", age(p.offline_modify_age)],
-          ["Extra hot names", list(p.offline_hot_extensions, "none")],
-          ["Offline cold names", list(p.offline_cold_extensions, "same as above")],
-          ["Reconcile", flag(p.reconcile)],
-        ])}
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Filesystems &amp; Pools</h2>
+          <div class="panel-sub">Resolved per-mount hot and warm pools behind <span class="mono">${esc(c.mount)}</span></div>
+        </div>
+        <span class="pill">${(c.filesystems || []).length} mounts</span>
       </div>
-      <div>
-        <h3>Tape</h3>
-        ${kv([
-          ["Policy", flag(p.archive_enabled)],
-          ["Endpoint", esc(c.archive.endpoint || "—")],
-          ["Prefix", esc(c.archive.prefix || "—")],
-          ["Owner", esc(c.archive.uid + ":" + c.archive.gid)],
-          ["Tasks", esc(c.archive.global_tasks ? "up to " + c.archive.max_tasks + ", " + c.archive.global_tasks + " shared" : "up to " + c.archive.max_tasks)],
-          ["Checksum", esc(c.archive.checksum || "—")],
-          ["Token", c.archive.token_set ? `<span class="on">set</span>` : "not set"],
-          ["Size", p.archive_min_bytes ? bytes(p.archive_min_bytes) + " and larger" : "any size"],
-          ["Prefixes", tapeScope],
-          ["Names", list(p.archive_names, "any name")],
-          ["Access age", age(p.archive_access_age)],
-          ["Modify age", age(p.archive_modify_age)],
-        ])}
-        <h3>Backup</h3>
-        ${kv([
-          ["Schedule", flag(c.backup.enabled)],
-          ["Level", esc(String(c.backup.level || "—"))],
-          ["Every", age(c.backup.interval)],
-          ["New full above", c.backup.full_ratio ? esc(c.backup.full_ratio + " of the current full") : "—"],
-          ["Tasks", esc(String(c.backup.max_tasks || "—"))],
-          ["Tools", esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")],
-          ["Images", esc(c.backup.archive_dir || "—")],
-          ["ZIP prefix", esc(c.backup.zip_prefix || "—")],
-          ["Inline below", bytes(c.backup.min_size)],
-        ])}
+      <div class="panel-body flush">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Mount</th><th>Hot pool (NVMe)</th><th>Warm pool (HDD)</th><th>Scratch directories</th></tr></thead>
+            <tbody>${fsRows || `<tr class="empty-row"><td colspan="4">No mount is configured.</td></tr>`}</tbody>
+          </table>
+        </div>
       </div>
     </div>
-    <div class="cols">
-      <div>
-        <h3>Rates</h3>
-        ${kv([
-          ["Floor", bytes(c.min_size)],
-          ["Local tasks", esc(String(c.gateway.max_tasks || "—"))],
-          ["Local bytes", esc(rateBytes(c.gateway.max_bytes_per_sec))],
-          ["Local files", esc(rateFiles(c.gateway.max_files_per_sec))],
-          ["Cluster bytes", esc(rateBytes(c.global.max_bytes_per_sec))],
-          ["Cluster files", esc(rateFiles(c.global.max_files_per_sec))],
-          ["Idle before move", age(c.min_idle)],
-          ["Stable window", age(c.stable_window)],
-          ["Claim lock", age(c.lock_ttl)],
-          ["Orphan after", age(c.orphan_after)],
-          ["Attempts", esc(String(c.max_attempts || "—"))],
-          ["Rewrites", c.include_rewrites ? "included" : "created files only"],
-          ["Probe", esc(c.probe + (c.probe_object ? " · " + c.probe_object : ""))],
-        ])}
+
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Disk policy</h2>
+          ${flagPill(p.offline_enabled, "offline walk on", "close-path only")}
+        </div>
+        <div class="panel-body">
+          ${kv([
+            ["Export tree", `<span class="mono">${esc(c.mount)}</span>`],
+            ["Subtree scope", scope],
+            ["Keep hot", chips(p.hot_extensions, "none")],
+            ["Allow cold", chips(p.cold_extensions, "any extension")],
+            ["Close cutoff", p.realtime_min_bytes ? `<span class="mono">${bytes(p.realtime_min_bytes)}</span> and larger` : `floor (<span class="mono">${bytes(c.min_size)}</span>)`],
+            ["Fullness guard", p.fullness_percent ? `<span class="pill off">${esc(p.fullness_percent + "%")}</span> <span class="mono">${bytes(p.fullness_min_bytes)}</span>+` : `<span style="color:var(--muted)">off</span>`],
+            ["Offline walk", flagPill(p.offline_enabled)],
+            ["Walk interval", age(p.offline_interval)],
+            ["Offline size", p.offline_min_bytes ? `<span class="mono">${bytes(p.offline_min_bytes)}</span> and larger` : `floor (<span class="mono">${bytes(c.min_size)}</span>)`],
+            ["Access age", age(p.offline_access_age)],
+            ["Modify age", age(p.offline_modify_age)],
+            ["Extra hot names", chips(p.offline_hot_extensions, "none")],
+            ["Offline cold names", chips(p.offline_cold_extensions, "same as shared")],
+            ["Reconcile", flagPill(p.reconcile)]
+          ])}
+        </div>
       </div>
-      <div>
-        <h3>Cluster</h3>
-        ${kv([
-          ["Gateway", esc(c.node_id)],
-          ["Listen", esc(c.nats.listen + ":" + c.nats.port)],
-          ["User", esc(c.nats.user || "—")],
-          ["Cluster", esc(c.nats.cluster_name || "—")],
-          ["Advertise", esc(c.nats.cluster_advertise || "—")],
-          ["Store", esc(c.nats.store_dir || "—")],
-          ["TLS", flag(c.nats.tls)],
-          ["Dashboard", esc((c.dashboard.listen || "—") + " · " + (c.dashboard.user || "—"))],
-          ["Certificate", esc(c.dashboard.cert || "—")],
-          ["Peers", peers],
-        ])}
+
+      <div class="stack">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Tape archive</h2>
+            ${flagPill(p.archive_enabled, "policy on", "policy off")}
+          </div>
+          <div class="panel-body">
+            ${kv([
+              ["Endpoint", `<span class="mono">${esc(c.archive.endpoint || "—")}</span>`],
+              ["Prefix", `<span class="mono">${esc(c.archive.prefix || "—")}</span>`],
+              ["Sealed owner", `<span class="mono">${esc(c.archive.uid + ":" + c.archive.gid)}</span>`],
+              ["Tasks", `<span class="mono">${esc(c.archive.global_tasks ? c.archive.max_tasks + " local · " + c.archive.global_tasks + " cluster" : c.archive.max_tasks + " local")}</span>`],
+              ["Checksum", `<span class="mono">${esc(c.archive.checksum || "—")}</span>`],
+              ["Bearer token", c.archive.token_set ? `<span class="pill on">configured</span>` : `<span style="color:var(--muted)">not set</span>`],
+              ["Min size", p.archive_min_bytes ? `<span class="mono">${bytes(p.archive_min_bytes)}</span> and larger` : `<span style="color:var(--muted)">any size</span>`],
+              ["Prefixes", chips(p.archive_prefixes, "any path")],
+              ["File names", chips(p.archive_names, "any name")],
+              ["Access age", age(p.archive_access_age)],
+              ["Modify age", age(p.archive_modify_age)]
+            ])}
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Backup schedule</h2>
+            ${flagPill(c.backup.enabled, "enabled", "disabled")}
+          </div>
+          <div class="panel-body">
+            ${kv([
+              ["Tree depth", `<span class="mono">level ${esc(String(c.backup.level || "—"))}</span>`],
+              ["Interval", age(c.backup.interval)],
+              ["Merge ratio", c.backup.full_ratio ? `<span class="mono">${esc(String(c.backup.full_ratio))}</span> of current full` : "—"],
+              ["Max tasks", `<span class="mono">${esc(String(c.backup.max_tasks || "—"))}</span>`],
+              ["Binaries", `<span class="mono">${esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")}</span>`],
+              ["Local images", `<span class="mono">${esc(c.backup.archive_dir || "—")}</span>`],
+              ["ZIP prefix", `<span class="mono">${esc(c.backup.zip_prefix || "—")}</span>`],
+              ["Inline below", `<span class="mono">${bytes(c.backup.min_size)}</span>`]
+            ])}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Rates &amp; timings</h2>
+          <span class="pill mono">${esc(c.probe || "auto")}</span>
+        </div>
+        <div class="panel-body">
+          ${kv([
+            ["Size floor", `<span class="mono">${bytes(c.min_size)}</span>`],
+            ["Local tasks", `<span class="mono">${esc(String(c.gateway.max_tasks || "—"))}</span>`],
+            ["Local bytes", rateBytes(c.gateway.max_bytes_per_sec)],
+            ["Local files", rateFiles(c.gateway.max_files_per_sec)],
+            ["Cluster bytes", rateBytes(c.global.max_bytes_per_sec)],
+            ["Cluster files", rateFiles(c.global.max_files_per_sec)],
+            ["Idle before move", age(c.min_idle)],
+            ["Stable window", age(c.stable_window)],
+            ["Claim lock TTL", age(c.lock_ttl)],
+            ["Orphan after", age(c.orphan_after)],
+            ["Max attempts", `<span class="mono">${esc(String(c.max_attempts || "—"))}</span>`],
+            ["Rewrites", c.include_rewrites ? "included" : "newly created files only"],
+            ["Probe object", `<span class="mono">${esc(c.probe_object || "—")}</span>`]
+          ])}
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Cluster &amp; dashboard</h2>
+          ${flagPill(c.nats.tls, "mTLS on", "TLS off")}
+        </div>
+        <div class="panel-body">
+          ${kv([
+            ["Gateway ID", `<span class="mono">${esc(c.node_id)}</span>`],
+            ["NATS client", `<span class="mono">${esc(c.nats.listen + ":" + c.nats.port)}</span>`],
+            ["NATS user", `<span class="mono">${esc(c.nats.user || "—")}</span>`],
+            ["Cluster name", `<span class="mono">${esc(c.nats.cluster_name || "—")}</span>`],
+            ["Advertise", `<span class="mono">${esc(c.nats.cluster_advertise || "—")}</span>`],
+            ["JetStream dir", `<span class="mono">${esc(c.nats.store_dir || "—")}</span>`],
+            ["Dashboard", `<span class="mono">${esc((c.dashboard.listen || "—") + " · " + (c.dashboard.user || "—"))}</span>`],
+            ["Dashboard cert", `<span class="mono">${esc(c.dashboard.cert || "—")}</span>`],
+            ["Peers", peers]
+          ])}
+        </div>
       </div>
     </div>`;
+
+  renderTopology();
 }
+
 async function loadConfig() {
-  const res = await fetch("/api/config");
-  if (!res.ok) return;
-  renderConfig(await res.json());
+  try {
+    const res = await fetch("/api/config", { cache: "no-store" });
+    if (!res.ok) return;
+    renderConfig(await res.json());
+  } catch (_) {}
 }
-tick();
+
+document.getElementById("refresh-btn").addEventListener("click", () => { tick(); loadConfig(); });
+
+setTab(location.hash.replace(/^#/, "") || "overview");
 loadConfig();
+tick();
 setInterval(tick, 5000);
 </script>
 </body>
