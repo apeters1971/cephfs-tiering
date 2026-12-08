@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 func TestSingleMountKeepsOneScratchDir(t *testing.T) {
 	cfg := Config{NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold"}
@@ -20,7 +24,7 @@ func TestSingleMountKeepsOneScratchDir(t *testing.T) {
 func TestMountsPutScratchOnEachCephFS(t *testing.T) {
 	cfg := Config{
 		NodeID: "gw-1", Mount: "/cern/home", ColdPool: "cold",
-		Mounts: []string{"/ceph/fs1", "/ceph/fs2"},
+		Mounts: []Mount{{Path: "/ceph/fs1"}, {Path: "/ceph/fs2"}},
 	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -41,7 +45,7 @@ func TestMountsPutScratchOnEachCephFS(t *testing.T) {
 func TestMountsNeedDistinctTapeNames(t *testing.T) {
 	cfg := Config{
 		NodeID: "gw-1", Mount: "/cern/home", ColdPool: "cold",
-		Mounts: []string{"/a/data", "/b/data"},
+		Mounts: []Mount{{Path: "/a/data"}, {Path: "/b/data"}},
 	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err == nil {
@@ -52,11 +56,86 @@ func TestMountsNeedDistinctTapeNames(t *testing.T) {
 func TestMountsRejectASharedTempDir(t *testing.T) {
 	cfg := Config{
 		NodeID: "gw-1", Mount: "/cern/home", ColdPool: "cold",
-		Mounts:  []string{"/ceph/fs1"},
+		Mounts:  []Mount{{Path: "/ceph/fs1"}},
 		TempDir: "/ceph/fs1/.tiering/tmp",
 	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected temp_dir to be rejected")
+	}
+}
+
+func TestSeveralFilesystemsUseDistinctPools(t *testing.T) {
+	cfg := unmarshalConfig(t, `
+node_id: gw-1
+mount: /cern/home
+hot_pool: cephfs_data
+cold_pool: cephfs_data_cold
+mounts:
+  - /dhome00
+  - /dhome01
+  - path: /dhome02
+    cold_pool: none
+  - path: /dhome03
+    hot_pool: special
+    cold_pool: dhome03_hdd
+`)
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	assertPools(t, cfg, "/dhome00", "dhome00_data", "dhome00_data_cold")
+	assertPools(t, cfg, "/dhome01", "dhome01_data", "dhome01_data_cold")
+	assertPools(t, cfg, "/dhome02", "dhome02_data", "")
+	assertPools(t, cfg, "/dhome03", "special", "dhome03_hdd")
+}
+
+func TestDisabledWarmPoolIsRejectedByName(t *testing.T) {
+	for _, name := range []string{"none", "disabled", "NONE"} {
+		cfg := Config{
+			NodeID: "gw-1", Mount: "/cern/home", ColdPool: name,
+			Mounts: []Mount{{Path: "/dhome00"}, {Path: "/dhome04"}},
+		}
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		_, warm := cfg.Pools("/dhome00")
+		if warm != "" {
+			t.Fatalf("cold_pool %q left warm pool %q", name, warm)
+		}
+		if hot, _ := cfg.Pools("/dhome04"); hot != "dhome04_data" {
+			t.Fatalf("hot pool %s", hot)
+		}
+	}
+}
+
+func TestOneFilesystemKeepsConfiguredPools(t *testing.T) {
+	cfg := Config{NodeID: "gw-1", Mount: "/mnt", HotPool: "hot", ColdPool: "cold"}
+	cfg.ApplyDefaults()
+	hot, warm := cfg.Pools("/mnt")
+	if hot != "hot" || warm != "cold" {
+		t.Fatalf("pools %s %s", hot, warm)
+	}
+	cfg.ColdPool = "none"
+	if _, warm := cfg.Pools("/mnt"); warm != "" {
+		t.Fatalf("warm %q", warm)
+	}
+}
+
+func unmarshalConfig(t *testing.T, y string) Config {
+	t.Helper()
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(y), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ApplyDefaults()
+	return cfg
+}
+
+func assertPools(t *testing.T, cfg Config, mount, hot, warm string) {
+	t.Helper()
+	gotHot, gotWarm := cfg.Pools(mount)
+	if gotHot != hot || gotWarm != warm {
+		t.Fatalf("%s pools %s %s, want %s %s", mount, gotHot, gotWarm, hot, warm)
 	}
 }

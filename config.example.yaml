@@ -29,7 +29,11 @@ mounts:
   - /dhome02
   - /dhome03
   - /dhome04
-# Used by `migrate -to hot`. The automatic policies do not read this.
+# One CephFS uses these names. Several mounts each have their own:
+# /dhome00 uses hot pool dhome00_data and warm pool dhome00_data_cold.
+# cold_pool: none (or disabled) turns those default warm pools off.
+# Policy migration onto a disabled warm tier is rejected. A single
+# mount can opt out with {path: /dhome02, cold_pool: none}.
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
 

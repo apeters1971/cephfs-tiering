@@ -121,7 +121,7 @@ func (OS) EnsureCold(tempDir, holdDir, pool string) error {
 		return err
 	}
 	if pool == "" {
-		return errors.New("cold pool is required")
+		return nil
 	}
 	return setDirLayout(tempDir, pool)
 }

@@ -196,10 +196,6 @@ func inject(configPath, path, to string) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	if target == record.TargetHot && cfg.HotPool == "" {
-		fmt.Fprintln(os.Stderr, "hot_pool is not configured")
-		os.Exit(1)
-	}
 	if target == record.TargetArchive && cfg.Archive.Endpoint == "" {
 		fmt.Fprintln(os.Stderr, "archive.endpoint is not configured")
 		os.Exit(1)
@@ -224,6 +220,16 @@ func inject(configPath, path, to string) {
 	}
 	if archive.OnTape(osfs, path) && (target == record.TargetHot || target == record.TargetCold) {
 		target = record.TargetRecall
+	}
+	mount, _ := volume.Containing(cfg.CephMounts(), path)
+	hot, warm := cfg.Pools(mount)
+	if (target == record.TargetHot || (target == record.TargetRecall && recallTo == "performance")) && hot == "" {
+		fmt.Fprintln(os.Stderr, "hot_pool is not configured")
+		os.Exit(1)
+	}
+	if (target == record.TargetCold || (target == record.TargetRecall && recallTo == "capacity")) && warm == "" {
+		fmt.Fprintln(os.Stderr, "warm pool is disabled")
+		os.Exit(1)
 	}
 	if target == record.TargetRecall && cfg.Archive.Endpoint == "" {
 		fmt.Fprintln(os.Stderr, "archive.endpoint is not configured")

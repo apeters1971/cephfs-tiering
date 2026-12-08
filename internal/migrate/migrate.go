@@ -142,6 +142,9 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 	if rec.Promote() && d.Pool == "" {
 		return rec, 0, fmt.Errorf("hot_pool is not configured")
 	}
+	if !rec.Promote() && d.ColdPool == "" {
+		return rec, 0, fmt.Errorf("%w: warm pool is disabled", ErrSkip)
+	}
 	if rec.Inode != 0 && info.Inode != rec.Inode {
 		return rec, 0, ErrSkip
 	}

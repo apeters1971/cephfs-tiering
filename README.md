@@ -22,6 +22,8 @@ Each tier has three names: a temperature, a role used by `migrate` and the recal
 
 `cold_pool` is the warm disk pool. The key keeps its name for compatibility. "Demote" below means hot to warm, and "promote" means warm to hot.
 
+One CephFS uses `hot_pool` and `cold_pool` as the pool names. Several filesystems each have their own. In the default layout, `/dhome00` uses hot pool `dhome00_data` and warm pool `dhome00_data_cold`, and the same pattern follows for `dhome01` through `dhome04`. `cold_pool: none` (or `disabled`) turns those default warm pools off. A mount written as `{path: /dhome02, cold_pool: none}` disables just that one, and `cold_pool: dhome02_hdd` names a different warm pool. While a filesystem's warm pool is disabled, the close path, the fullness guard, and the offline policy do not queue a move onto it. `enqueue` and `migrate -to capacity` are rejected for that filesystem, and so is a recall onto capacity.
+
 A new file is created on the performance pool. It moves to capacity while it is still a normal file, and to archive only through the tape path. Recall writes the bytes back and restores the saved owner, mode, and ACL.
 
 ![Performance, capacity, and archive. A new file arrives from NFS. Demote and promote run between the two disk pools. Archive and recall run to and from tape.](docs/tiers.png)
@@ -39,7 +41,7 @@ The online close path only demotes. Fullness only demotes. Reconcile is what mov
 
 **Online.** The probe watches `open` and `close` on every configured CephFS. When the last close of a file this process saw created arrives, the realtime policy decides whether to queue it. A file is queued when it is at least `min_size`, at least `policy.realtime.min_bytes`, and its extension is allowed. Extensions on `policy.hot_extensions` stay hot. `policy.cold_extensions`, when set, is the only set of extensions that may move. This path is driven by client activity: a close is the trigger, and a file that is never closed on this gateway is never seen here.
 
-**Offline.** A timer walks each CephFS mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs. `policy.offline.reconcile` compares each file's `ceph.file.layout.pool` with the tier that policy describes. A `hot_pool` file the policy selects is queued for demotion onto `cold_pool`. A `cold_pool` file the policy no longer selects is queued for promotion onto `hot_pool`. Promotion waits while that filesystem is over the fullness threshold, and it is skipped when `hot_pool` is empty. A file already on the wanted pool is left there.
+**Offline.** A timer walks each CephFS mount, about 20 seconds after the process starts and then every `policy.offline.interval`. Only the live gateway whose `node_id` sorts first runs the walk. It reads `ceph.dir.rctime` on each directory and skips a subtree whose recursive change time is unchanged since the last pass. For each regular file it applies the offline policy: the same extension rules, `policy.offline.min_bytes`, and age. A file qualifies when it has not been accessed for `access_age`, or has not been modified for `modify_age`. Zero disables that clock. `policy.offline.enabled` turns the walk on. While it is off, only the close path runs. `policy.offline.reconcile` compares each file's `ceph.file.layout.pool` with the tier that policy describes. A hot-pool file the policy selects is queued for demotion onto that filesystem's warm pool. A warm-pool file the policy no longer selects is queued for promotion onto its hot pool. Promotion waits while that filesystem is over the fullness threshold, and it is skipped when the hot pool is not configured. A demotion is not queued when the warm pool is disabled. A file already on the wanted pool is left there.
 
 **Fullness.** Both paths also watch how full the filesystem holding the file is. When used space reaches `policy.fullness.percent`, the size cutoff drops to `policy.fullness.min_bytes` and the walk stops requiring an old atime or mtime, so large files move before the volume returns `ENOSPC`. `percent: 0` disables that guard. The check is a `statfs` sample, taken at most every 5 seconds, on the close path and at the start of a walk.
 
@@ -86,7 +88,7 @@ packaging/                  RPM spec and build script
 1. A client creates a file through NFS. knfsd calls `vfs_open` and later `filp_close` on the gateway that served the RPC.
 2. The probe counts opens for regular files on the CephFS superblock (`0x00c36400`). When the last close happens for a file this process saw created, it emits the path, device, and inode.
 3. A path seen through a letter bind such as `/cern/home/a/...` is rewritten onto its CephFS mount, for example `/dhome00/a/...`. The agent writes a `hot` record into the JetStream KV when the realtime policy matches. The file has to sit on a configured CephFS, outside that filesystem's `.tiering` directory, and be at least `min_size`. A file at least `policy.realtime.min_bytes` is queued on close. An extension on the hot list stays where it is.
-4. After `min_idle` (default 30s) the preferred gateway claims the record, copies it onto `cold_pool`, and renames the copy into place.
+4. After `min_idle` (default 30s) the preferred gateway claims the record, copies it onto that filesystem's warm pool, and renames the copy into place. A disabled warm pool leaves the file where it is.
 5. The record becomes `cold`. The path is unchanged. The inode number changes, because the rename replaces the directory entry.
 
 `include_rewrites: false` (the default) queues only files the probe saw created, or opened while they were still empty. Set it to `true` to also queue files that were rewritten and then closed.
@@ -119,7 +121,7 @@ The eBPF map is keyed by the kernel's `s_dev`, and `stat` reports a differently 
 
 The walk has its own size and extension fields. `policy.offline.hot_extensions` is added to the shared hot list. A non-empty `policy.offline.cold_extensions` replaces the shared allow-list for the walk. `access_age` and `modify_age` are independent: a file is queued when it has not been accessed for that long, or when it has not been modified for that long. Zero disables that clock. With both zero, the name and the size are enough. A zero atime or mtime is treated as unknown and does not count as old. Durations use Go units, so 30 days is `720h`.
 
-`policy.offline.reconcile` makes the walk correct the pool as well as select new demotions. It reads `ceph.file.layout.pool`. A missing attribute is treated as `hot_pool`. A pool that is neither `hot_pool` nor `cold_pool` is left alone. A file on `cold_pool` that the offline policy does not select is promoted. A file on `hot_pool` that the policy selects is demoted. While that filesystem is over `policy.fullness.percent`, promotions are not queued. `hot_pool` is required for a promotion. Turning reconcile on changes the scan stamp, so the next pass walks the tree again.
+`policy.offline.reconcile` makes the walk correct the pool as well as select new demotions. It reads `ceph.file.layout.pool`. A missing attribute is treated as the hot pool. A pool that is neither that filesystem's hot pool nor its warm pool is left alone. A warm-pool file the offline policy does not select is promoted. A hot-pool file the policy selects is demoted. With several filesystems those pools are per filesystem (`dhome00_data` and `dhome00_data_cold`). A demotion is not queued when that filesystem's warm pool is disabled. While that filesystem is over `policy.fullness.percent`, promotions are not queued. The hot pool is required for a promotion. Turning reconcile on changes the scan stamp, so the next pass walks the tree again.
 
 ## Shared store
 
@@ -209,6 +211,8 @@ One process runs on each gateway, and every gateway uses the same file.
 
 **Mounts.** `mount` is the tree knfsd exports and hpack walks. When that tree is several CephFS filesystems joined by `a`–`z` bind mounts, list the real CephFS mount points in `mounts`. The offline walk and the rename run on those mount points, and fullness is a `statfs` of the filesystem that holds the file. A path that arrives through a letter bind is rewritten onto its CephFS mount before the rename, because Linux `rename` cannot cross mount points, even two mounts of the same filesystem. The rewrite uses `/proc/self/mountinfo`, which is re-read on every sweep and whenever a path does not map, so a bind mount added while the daemon runs is picked up. The order of `mounts` is part of every record key and must be the same on all gateways. Leave `mounts` out when `mount` is itself the only CephFS.
 
+**Pools.** With one CephFS, `hot_pool` and `cold_pool` are the pool names. `cold_pool: none` or `disabled` turns the warm tier off. With several entries in `mounts`, each filesystem has its own pools: the hot pool of `/dhome00` is `dhome00_data` and the warm pool is `dhome00_data_cold`. `cold_pool: none` or `disabled` turns every one of those default warm pools off. Any other global `cold_pool` value leaves them on. A mount object can replace either name, or disable one filesystem: `{path: /dhome02, cold_pool: none}`. Startup logs `warm pool disabled` for each filesystem that has no warm pool. The close path, fullness, and the offline policy then leave files on that filesystem's hot pool. `enqueue`, `migrate -to capacity`, and a recall to capacity fail with `warm pool is disabled`. Promotion onto the hot pool still runs.
+
 **Scratch directories.** Each CephFS gets `.tiering/tmp` and `.tiering/hold` at its top, for example `/dhome00/.tiering/tmp`. Files there are never migrated. The process creates each `.tiering` directory and puts an empty `.nobackup` file in it, so HPACK skips it. The backup image directory gets the same marker at its top level. `temp_dir` and `hold_dir` override the paths only when `mounts` is omitted, and must then be on `mount`.
 
 **Gateway identity.** `node_id` matches `[A-Za-z0-9_-]+`. `${hostname}` in `node_id` or `nats.cluster_advertise` is replaced with this machine's short name, the part before the first dot, so `cern-nfs-stateless-03.cern.ch` runs as `cern-nfs-stateless-03`. `nats.cluster_advertise` is the `host:port` where the other gateways dial this node's cluster route. `nats.peers` lists every gateway, including this one, as `nats://host:6222`. `nats.listen` and `nats.port` are the local client address.
@@ -232,7 +236,10 @@ mounts:
   - /dhome02
   - /dhome03
   - /dhome04
-# Used by `migrate -to hot`. The automatic policies do not read this.
+# One CephFS uses these names. Several mounts each have their own:
+# /dhome00 uses hot pool dhome00_data and warm pool dhome00_data_cold.
+# cold_pool: none disables those default warm pools. Policy migration
+# onto a disabled warm tier is rejected.
 hot_pool: cephfs_data
 cold_pool: cephfs_data_cold
 

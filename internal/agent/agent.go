@@ -135,8 +135,16 @@ func (a *Agent) Run(ctx context.Context) error {
 			return err
 		}
 		temp, hold := a.cfg.Scratch(m)
-		if err := a.fs.EnsureCold(temp, hold, a.cfg.ColdPool); err != nil {
+		hot, warm := a.cfg.Pools(m)
+		pool := warm
+		if pool == "" {
+			pool = hot
+		}
+		if err := a.fs.EnsureCold(temp, hold, pool); err != nil {
 			return err
+		}
+		if warm == "" {
+			a.log.Warn("warm pool disabled", "mount", m, "hot_pool", hot)
 		}
 	}
 	if a.nc != nil {
@@ -212,6 +220,9 @@ func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
 	c.Path = path
 	set := a.cfg.RealtimeSet(a.diskFull(ctx, vol))
 	if !set.Match(policy.Meta{Name: filepath.Base(c.Path), Size: c.Size}, time.Now()) {
+		return
+	}
+	if _, warm := a.cfg.Pools(vol); warm == "" {
 		return
 	}
 	if idx, ok := a.volIndex(c.Path); ok {
@@ -351,10 +362,17 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 	if idx, ok := a.volIndex(placed); ok {
 		rec.Vol = idx
 	}
+	root, ok := a.volumeOf(rec.Path)
+	if !ok {
+		root = a.cfg.CephMounts()[0]
+	}
+	hot, warm := a.cfg.Pools(root)
 	if rec.OnTape() {
-		root, ok := a.volumeOf(rec.Path)
-		if !ok {
-			root = a.cfg.Mount
+		if rec.ToRecall() && rec.RecallTo != "performance" && warm == "" {
+			err := fmt.Errorf("%w: warm pool is disabled", migrate.ErrSkip)
+			a.log.Warn("archive", "path", rec.Path, "err", err)
+			a.release(ctx, key, rec, err)
+			return
 		}
 		vol := rec.Vol
 		err := archive.Request{
@@ -363,7 +381,7 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 			Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
 			Token: a.cfg.Archive.Token,
 			UID:   a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
-			HotPool: a.cfg.HotPool, ColdPool: a.cfg.ColdPool,
+			HotPool: hot, ColdPool: warm,
 			Client: a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
 			Busy: func(ctx context.Context, dev, ino uint64) bool {
 				return a.fileBusy(ctx, vol, dev, ino)
@@ -378,8 +396,14 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		a.noteTier(true, rec.Size)
 		return
 	}
-	if rec.Promote() && a.cfg.HotPool == "" {
+	if rec.Promote() && hot == "" {
 		err := fmt.Errorf("hot_pool is not configured")
+		a.log.Warn("migrate", "path", rec.Path, "err", err)
+		a.release(ctx, key, rec, err)
+		return
+	}
+	if !rec.Promote() && warm == "" {
+		err := fmt.Errorf("%w: warm pool is disabled", migrate.ErrSkip)
 		a.log.Warn("migrate", "path", rec.Path, "err", err)
 		a.release(ctx, key, rec, err)
 		return
@@ -399,19 +423,20 @@ func (a *Agent) deps(key string, rec record.File) migrate.Deps {
 	if rec.Force {
 		min = 0
 	}
-	pool := ""
-	if rec.Promote() {
-		pool = a.cfg.HotPool
-	}
 	vol, ok := a.volumeOf(rec.Path)
 	if !ok {
 		vol = a.cfg.CephMounts()[0]
+	}
+	hot, warm := a.cfg.Pools(vol)
+	pool := ""
+	if rec.Promote() {
+		pool = hot
 	}
 	temp, hold := a.cfg.Scratch(vol)
 	idx := rec.Vol
 	return migrate.Deps{
 		FS: a.fs, Store: a.store, Key: key, Limiter: a.lim,
-		ColdPool: a.cfg.ColdPool, Pool: pool, TempDir: temp, HoldDir: hold,
+		ColdPool: warm, Pool: pool, TempDir: temp, HoldDir: hold,
 		StableWindow: a.cfg.StableWindow.D(), StableTries: 3,
 		LeaseTTL: a.cfg.LockTTL.D(), MinSize: min, NodeID: a.id,
 		Busy: func(ctx context.Context, dev, ino uint64) bool {
@@ -735,8 +760,12 @@ func (a *Agent) runScan(ctx context.Context) {
 	if !a.scanLeader() {
 		return
 	}
-	if a.cfg.Policy.Offline.Reconcile && a.cfg.HotPool == "" {
-		a.log.Warn("reconcile promotes nothing until hot_pool is set")
+	if a.cfg.Policy.Offline.Reconcile {
+		for _, m := range a.cfg.CephMounts() {
+			if hot, _ := a.cfg.Pools(m); hot == "" {
+				a.log.Warn("reconcile promotes nothing until hot_pool is set", "mount", m)
+			}
+		}
 	}
 	queued := 0
 	for _, vol := range a.cfg.CephMounts() {
@@ -792,14 +821,22 @@ func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info 
 	if !ok {
 		return false
 	}
+	mount, ok := a.volumeOf(path)
+	if !ok {
+		return false
+	}
+	hot, warm := a.cfg.Pools(mount)
 	if a.cfg.Archive.Endpoint != "" {
 		if to, recall, ok := a.tapeAction(path, info, now); ok {
+			if to == record.TargetRecall && recall == "capacity" && warm == "" {
+				return false
+			}
 			return a.queueTape(ctx, vol, c, to, recall)
 		}
 	}
 	wantCold := set.Match(a.meta(path, info), now)
 	if !a.cfg.Policy.Offline.Reconcile {
-		if !wantCold {
+		if !wantCold || warm == "" {
 			return false
 		}
 		a.queue(ctx, vol, c)
@@ -809,7 +846,10 @@ func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info 
 	if !known {
 		return false
 	}
-	toHot, move := policy.Correct(wantCold, onCold, full, a.cfg.HotPool != "")
+	toHot, move := policy.Correct(wantCold, onCold, full, hot != "")
+	if move && !toHot && warm == "" {
+		return false
+	}
 	if move {
 		target := record.TargetCold
 		if toHot {
@@ -825,18 +865,27 @@ func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info 
 // A missing attribute is treated as hot. A pool that is neither hot nor
 // cold is unknown, and the scan leaves that file alone.
 func (a *Agent) layoutTier(path string) (onCold, known bool) {
+	mount, ok := a.volumeOf(path)
+	if !ok {
+		mounts := a.cfg.CephMounts()
+		if len(mounts) == 0 {
+			return false, false
+		}
+		mount = mounts[0]
+	}
+	hot, warm := a.cfg.Pools(mount)
 	raw, err := a.fs.Xattr(path, fsys.LayoutPoolXattr)
 	if err != nil {
 		return false, true
 	}
 	pool := strings.Trim(raw, "\x00 ")
-	switch pool {
-	case "":
+	if pool == "" {
 		return false, true
-	case a.cfg.ColdPool:
+	}
+	if warm != "" && pool == warm {
 		return true, true
 	}
-	if a.cfg.HotPool != "" && pool == a.cfg.HotPool {
+	if hot != "" && pool == hot {
 		return false, true
 	}
 	return false, false

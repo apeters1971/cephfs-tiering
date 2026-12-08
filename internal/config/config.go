@@ -177,16 +177,61 @@ type OfflinePolicy struct {
 	Reconcile bool `yaml:"reconcile"`
 }
 
+// Mount is one CephFS. A YAML string is the mount path. An object can name
+// that filesystem's pools. cold_pool: none disables its warm tier.
+type Mount struct {
+	Path     string
+	HotPool  string
+	ColdPool string
+	hotSet   bool
+	warmSet  bool
+}
+
+func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		var path string
+		if err := n.Decode(&path); err != nil {
+			return err
+		}
+		*m = Mount{Path: path}
+		return nil
+	}
+	var raw struct {
+		Path     string  `yaml:"path"`
+		HotPool  *string `yaml:"hot_pool"`
+		ColdPool *string `yaml:"cold_pool"`
+	}
+	if err := n.Decode(&raw); err != nil {
+		return err
+	}
+	*m = Mount{Path: raw.Path}
+	if raw.HotPool != nil {
+		m.HotPool = *raw.HotPool
+		m.hotSet = true
+	}
+	if raw.ColdPool != nil {
+		m.ColdPool = *raw.ColdPool
+		m.warmSet = true
+	}
+	return nil
+}
+
 // Config is one gateway's settings. A zero byte or file rate means unlimited.
 // include_rewrites defaults to false, so only files seen being created are queued.
 // Mount is the exported tree. Mounts lists the CephFS mount points behind it
 // when letter directories of Mount are bind mounts. Rename cannot cross from
 // a bind mount onto another mount point, so each CephFS mount keeps its own
 // .tiering directory.
+//
+// HotPool and ColdPool are the pool names when this process has one CephFS.
+// ColdPool "none" or "disabled" turns that warm tier off. With several
+// mounts, /dhome00 uses hot pool dhome00_data and warm pool dhome00_data_cold
+// unless that mount names its own. A disabled warm pool rejects policy
+// migration onto the warm tier.
 type Config struct {
 	NodeID          string          `yaml:"node_id"`
 	Mount           string          `yaml:"mount"`
-	Mounts          []string        `yaml:"mounts"`
+	Mounts          []Mount         `yaml:"mounts"`
 	HotPool         string          `yaml:"hot_pool"`
 	ColdPool        string          `yaml:"cold_pool"`
 	TempDir         string          `yaml:"temp_dir"`
@@ -261,7 +306,7 @@ func (c *Config) ApplyDefaults() {
 		c.Mount = filepath.Clean(c.Mount)
 	}
 	for i, m := range c.Mounts {
-		c.Mounts[i] = filepath.Clean(m)
+		c.Mounts[i].Path = filepath.Clean(m.Path)
 	}
 	if len(c.Mounts) == 0 {
 		if c.TempDir == "" && c.Mount != "" {
@@ -443,18 +488,18 @@ func (c Config) Validate() error {
 		seen := map[string]bool{}
 		names := map[string]string{}
 		for _, m := range c.Mounts {
-			if !filepath.IsAbs(m) {
-				return fmt.Errorf("mounts entry %q must be an absolute path", m)
+			if m.Path == "" || !filepath.IsAbs(m.Path) {
+				return fmt.Errorf("mounts entry %q must be an absolute path", m.Path)
 			}
-			if seen[m] {
-				return fmt.Errorf("mounts entry %q is repeated", m)
+			if seen[m.Path] {
+				return fmt.Errorf("mounts entry %q is repeated", m.Path)
 			}
-			seen[m] = true
-			base := filepath.Base(m)
+			seen[m.Path] = true
+			base := filepath.Base(m.Path)
 			if prev, ok := names[base]; ok {
-				return fmt.Errorf("mounts %q and %q share the name %q, which names their tape directory", prev, m, base)
+				return fmt.Errorf("mounts %q and %q share the name %q, which names their tape directory", prev, m.Path, base)
 			}
-			names[base] = m
+			names[base] = m.Path
 		}
 	}
 	switch c.Probe {
@@ -537,11 +582,65 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// poolDisabled reports the cold_pool sentinels that turn a warm tier off.
+func poolDisabled(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "none", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
+// Pools reports the hot and warm pool for the CephFS mounted at mount.
+// Warm is empty when that filesystem's warm tier is disabled. Policy
+// migration onto an empty warm pool is rejected.
+//
+// One filesystem uses hot_pool and cold_pool. Several filesystems each
+// use <name>_data and <name>_data_cold, so /dhome00 uses dhome00_data
+// and dhome00_data_cold. A mount's own hot_pool or cold_pool replaces
+// that default. cold_pool: none disables the warm pool.
+func (c Config) Pools(mount string) (hot, warm string) {
+	mount = filepath.Clean(mount)
+	multi := len(c.Mounts) > 1
+	var spec *Mount
+	for i := range c.Mounts {
+		if filepath.Clean(c.Mounts[i].Path) == mount {
+			spec = &c.Mounts[i]
+			break
+		}
+	}
+	if spec != nil && spec.hotSet {
+		hot = spec.HotPool
+	} else if multi {
+		hot = filepath.Base(mount) + "_data"
+	} else {
+		hot = c.HotPool
+	}
+	if spec != nil && spec.warmSet {
+		if !poolDisabled(spec.ColdPool) && spec.ColdPool != "" {
+			warm = spec.ColdPool
+		}
+		return hot, warm
+	}
+	if poolDisabled(c.ColdPool) {
+		return hot, ""
+	}
+	if multi {
+		return hot, filepath.Base(mount) + "_data_cold"
+	}
+	return hot, c.ColdPool
+}
+
 // CephMounts is the list of CephFS mount points this process renames on.
 // Without mounts, that is the single export.
 func (c Config) CephMounts() []string {
 	if len(c.Mounts) > 0 {
-		return append([]string{}, c.Mounts...)
+		out := make([]string, len(c.Mounts))
+		for i, m := range c.Mounts {
+			out[i] = m.Path
+		}
+		return out
 	}
 	if c.Mount != "" {
 		return []string{c.Mount}
@@ -563,7 +662,7 @@ func (c Config) outsideVolumes(path string) bool {
 		return false
 	}
 	for _, m := range c.Mounts {
-		if under(m, path) {
+		if under(m.Path, path) {
 			return false
 		}
 	}

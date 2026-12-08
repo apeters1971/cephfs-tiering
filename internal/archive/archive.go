@@ -540,6 +540,9 @@ func (r Request) lockDown() error {
 }
 
 func (r Request) restore(ctx context.Context) error {
+	if r.Rec.RecallTo != "performance" && r.ColdPool == "" {
+		return fmt.Errorf("%w: warm pool is disabled", migrate.ErrSkip)
+	}
 	path := r.Rec.Path
 	if !OnTape(r.FS, path) {
 		return fmt.Errorf("%s is not archived", path)

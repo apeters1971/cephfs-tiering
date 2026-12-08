@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/fsys"
@@ -32,7 +34,7 @@ func TestTapeNameSeparatesMounts(t *testing.T) {
 	if got := one.tapeName("/mnt", "/mnt/a/b"); got != "a/b" {
 		t.Fatalf("single mount %q", got)
 	}
-	many := &Agent{cfg: config.Config{Mount: "/cern/home", Mounts: []string{"/dhome00", "/dhome01"}}}
+	many := &Agent{cfg: config.Config{Mount: "/cern/home", Mounts: []config.Mount{{Path: "/dhome00"}, {Path: "/dhome01"}}}}
 	if got := many.tapeName("/dhome01", "/dhome01/a/b"); got != "dhome01/a/b" {
 		t.Fatalf("several mounts %q", got)
 	}
@@ -248,4 +250,103 @@ func TestScanQueuesTapeAndRecall(t *testing.T) {
 	if _, _, err := st.Get(context.Background(), record.FileKey(0, 5)); err == nil {
 		t.Fatal("a young file must not be archived by the policy")
 	}
+}
+
+func TestPolicySkipsADisabledWarmPool(t *testing.T) {
+	fs := fsys.NewMem()
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/cern/home", ColdPool: "none",
+		Mounts: []config.Mount{{Path: "/dhome00"}, {Path: "/dhome01"}},
+		Policy: config.PolicyConfig{Realtime: config.RealtimePolicy{MinBytes: 1}},
+	}
+	ag := New(cfg, memstore.New(), fs, nil, nil, nil)
+	ag.observe(context.Background(), probe.Candidate{Path: "/dhome00/a.dat", Dev: 1, Inode: 3, Size: 100})
+	ag.observe(context.Background(), probe.Candidate{Path: "/dhome01/b.dat", Dev: 1, Inode: 4, Size: 100})
+	if n := len(ag.takePending(10)); n != 0 {
+		t.Fatalf("queued %d files onto a disabled warm pool", n)
+	}
+}
+
+func TestScanDemotesOnlyFilesystemsWithAWarmPool(t *testing.T) {
+	fs := fsys.NewMem()
+	fs.Mkdir("/dhome00")
+	fs.Mkdir("/dhome01")
+	old := time.Now().Add(-48 * time.Hour)
+	fs.Seed("/dhome00/old.dat", 1, 4, []byte("0123456789"))
+	fs.SetTimes("/dhome00/old.dat", old, old)
+	fs.Seed("/dhome01/old.dat", 1, 5, []byte("0123456789"))
+	fs.SetTimes("/dhome01/old.dat", old, old)
+	cfg := loadPools(t, `
+node_id: gw1
+mount: /cern/home
+cold_pool: cephfs_data_cold
+mounts:
+  - /dhome00
+  - path: /dhome01
+    cold_pool: none
+policy:
+  offline:
+    min_bytes: 1
+    access_age: 24h
+`)
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.runScan(context.Background())
+	raw, _, err := st.Get(context.Background(), record.FileKey(0, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StateHot {
+		t.Fatalf("dhome00 state %s", got.State)
+	}
+	if _, _, err := st.Get(context.Background(), record.FileKey(1, 5)); err == nil {
+		t.Fatal("dhome01 demoted onto a disabled warm pool")
+	}
+}
+
+func TestDemotionUsesTheFilesystemWarmPool(t *testing.T) {
+	fs := fsys.NewMem()
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/cern/home", ColdPool: "cephfs_data_cold",
+		Mounts:  []config.Mount{{Path: "/dhome00"}, {Path: "/dhome01"}},
+		MinIdle: config.Duration(0),
+		LockTTL: config.Duration(time.Minute),
+		Policy:  config.PolicyConfig{Realtime: config.RealtimePolicy{MinBytes: 1}},
+		Gateway: config.GatewayConfig{MaxTasks: 2},
+	}
+	const path = "/dhome00/a.dat"
+	temp, hold := cfg.Scratch("/dhome00")
+	if err := fs.EnsureCold(temp, hold, "dhome00_data_cold"); err != nil {
+		t.Fatal(err)
+	}
+	fs.Seed(path, 1, 9, []byte("payload-bytes"))
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.observe(context.Background(), probe.Candidate{Path: path, Dev: 1, Inode: 9, Size: int64(len("payload-bytes"))})
+	keys := ag.takePending(1)
+	if len(keys) != 1 {
+		t.Fatal(keys)
+	}
+	rec, rev, ok := ag.claim(context.Background(), keys[0])
+	if !ok {
+		t.Fatal("claim")
+	}
+	ag.runClaimed(context.Background(), keys[0], rec, rev)
+	if got := fs.LayoutPool(path); got != "dhome00_data_cold" {
+		t.Fatalf("pool %q", got)
+	}
+}
+
+func loadPools(t *testing.T, y string) config.Config {
+	t.Helper()
+	var cfg config.Config
+	if err := yaml.Unmarshal([]byte(y), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ApplyDefaults()
+	return cfg
 }
