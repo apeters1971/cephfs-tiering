@@ -75,8 +75,28 @@
   th { text-align: left; color: var(--muted); font-weight: 550; font-size: 12px; }
   td, th { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); }
   .empty { color: var(--muted); }
+  h3 {
+    font-size: 12px;
+    margin: 18px 0 8px;
+    color: var(--muted);
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 32px; }
+  .kv { display: grid; grid-template-columns: minmax(128px, 40%) 1fr; gap: 3px 12px; margin: 0; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .off { color: var(--amber); font-weight: 650; }
+  .on { color: var(--teal); font-weight: 650; }
+  .peers { margin: 4px 0 0; padding-left: 18px; }
+  .peers li { overflow-wrap: anywhere; }
+  tr.warm td:first-child { box-shadow: inset 3px 0 0 var(--teal); padding-left: 10px; }
+  tr.hotonly td:first-child { box-shadow: inset 3px 0 0 var(--amber); padding-left: 10px; }
+  td.sub { color: var(--muted); font-size: 12px; }
   @media (max-width: 800px) {
     .cards { grid-template-columns: repeat(2, 1fr); }
+    .cols { grid-template-columns: 1fr; }
     header, main { padding-left: 16px; padding-right: 16px; }
   }
 </style>
@@ -118,6 +138,12 @@
       <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
       <tbody id="active"></tbody>
     </table>
+  </section>
+
+  <section class="panel" id="cfg-panel">
+    <h2>Configuration</h2>
+    <div class="meta" id="cfg-note">Read only. This is the file this gateway loaded. Passwords and the tape token stay off this page.</div>
+    <div id="cfg"></div>
   </section>
 </main>
 <script>
@@ -178,7 +204,131 @@ async function tick() {
   const rows = s.backup.active || [];
   body.innerHTML = rows.length ? rows.map(r => row(r.path, r.kind, r.owner)).join("") : `<tr><td class="empty" colspan="3">Nothing is running.</td></tr>`;
 }
+function flag(on) {
+  return on ? `<span class="on">on</span>` : `<span class="off">off</span>`;
+}
+function list(xs, empty) {
+  if (!xs || !xs.length) return esc(empty);
+  return xs.map(esc).join(", ");
+}
+function age(s) { return s ? esc(s) : "off"; }
+function rateBytes(n) { return n ? bytes(n) + "/s" : "unlimited"; }
+function rateFiles(n) { return n ? fmt.format(n) + "/s" : "unlimited"; }
+function kv(rows) {
+  return `<dl class="kv">` + rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("") + `</dl>`;
+}
+function renderConfig(c) {
+  const p = c.policy;
+  const files = (c.filesystems || []).map(fs => `<tr class="${fs.warm_disabled ? "hotonly" : "warm"}">
+    <td>${esc(fs.path)}</td>
+    <td>${esc(fs.hot_pool)}</td>
+    <td>${fs.warm_disabled ? `<span class="off">disabled</span>` : esc(fs.warm_pool)}</td>
+    <td class="sub">${esc(fs.temp_dir)}<br>${esc(fs.hold_dir)}</td>
+  </tr>`).join("");
+  const scope = p.whole_mount ? esc("whole mount") : list(p.prefixes, "whole mount");
+  const tapeScope = list(p.archive_prefixes, "any path");
+  const peers = (c.nats.peers || []).length
+    ? `<ul class="peers">${c.nats.peers.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`
+    : esc("none");
+  document.getElementById("cfg").innerHTML = `
+    <h3>Filesystems</h3>
+    <table>
+      <thead><tr><th>Mount</th><th>Hot pool</th><th>Warm pool</th><th>Scratch</th></tr></thead>
+      <tbody>${files || `<tr><td class="empty" colspan="4">No mount is configured.</td></tr>`}</tbody>
+    </table>
+    <div class="cols">
+      <div>
+        <h3>Disk policy</h3>
+        ${kv([
+          ["Export", esc(c.mount)],
+          ["Scope", scope],
+          ["Stays hot", list(p.hot_extensions, "none")],
+          ["Cold names", list(p.cold_extensions, "any extension")],
+          ["On close", p.realtime_min_bytes ? bytes(p.realtime_min_bytes) + " and larger" : "the floor, " + bytes(c.min_size)],
+          ["Fullness", p.fullness_percent ? esc(p.fullness_percent + "% · " + bytes(p.fullness_min_bytes) + " and larger") : "off"],
+          ["Offline walk", flag(p.offline_enabled)],
+          ["Walk every", age(p.offline_interval)],
+          ["Offline size", p.offline_min_bytes ? bytes(p.offline_min_bytes) + " and larger" : "the floor, " + bytes(c.min_size)],
+          ["Access age", age(p.offline_access_age)],
+          ["Modify age", age(p.offline_modify_age)],
+          ["Extra hot names", list(p.offline_hot_extensions, "none")],
+          ["Offline cold names", list(p.offline_cold_extensions, "same as above")],
+          ["Reconcile", flag(p.reconcile)],
+        ])}
+      </div>
+      <div>
+        <h3>Tape</h3>
+        ${kv([
+          ["Policy", flag(p.archive_enabled)],
+          ["Endpoint", esc(c.archive.endpoint || "—")],
+          ["Prefix", esc(c.archive.prefix || "—")],
+          ["Owner", esc(c.archive.uid + ":" + c.archive.gid)],
+          ["Tasks", esc(c.archive.global_tasks ? "up to " + c.archive.max_tasks + ", " + c.archive.global_tasks + " shared" : "up to " + c.archive.max_tasks)],
+          ["Checksum", esc(c.archive.checksum || "—")],
+          ["Token", c.archive.token_set ? `<span class="on">set</span>` : "not set"],
+          ["Size", p.archive_min_bytes ? bytes(p.archive_min_bytes) + " and larger" : "any size"],
+          ["Prefixes", tapeScope],
+          ["Names", list(p.archive_names, "any name")],
+          ["Access age", age(p.archive_access_age)],
+          ["Modify age", age(p.archive_modify_age)],
+        ])}
+        <h3>Backup</h3>
+        ${kv([
+          ["Schedule", flag(c.backup.enabled)],
+          ["Level", esc(String(c.backup.level || "—"))],
+          ["Every", age(c.backup.interval)],
+          ["New full above", c.backup.full_ratio ? esc(c.backup.full_ratio + " of the current full") : "—"],
+          ["Tasks", esc(String(c.backup.max_tasks || "—"))],
+          ["Tools", esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")],
+          ["Images", esc(c.backup.archive_dir || "—")],
+          ["ZIP prefix", esc(c.backup.zip_prefix || "—")],
+          ["Inline below", bytes(c.backup.min_size)],
+        ])}
+      </div>
+    </div>
+    <div class="cols">
+      <div>
+        <h3>Rates</h3>
+        ${kv([
+          ["Floor", bytes(c.min_size)],
+          ["Local tasks", esc(String(c.gateway.max_tasks || "—"))],
+          ["Local bytes", esc(rateBytes(c.gateway.max_bytes_per_sec))],
+          ["Local files", esc(rateFiles(c.gateway.max_files_per_sec))],
+          ["Cluster bytes", esc(rateBytes(c.global.max_bytes_per_sec))],
+          ["Cluster files", esc(rateFiles(c.global.max_files_per_sec))],
+          ["Idle before move", age(c.min_idle)],
+          ["Stable window", age(c.stable_window)],
+          ["Claim lock", age(c.lock_ttl)],
+          ["Orphan after", age(c.orphan_after)],
+          ["Attempts", esc(String(c.max_attempts || "—"))],
+          ["Rewrites", c.include_rewrites ? "included" : "created files only"],
+          ["Probe", esc(c.probe + (c.probe_object ? " · " + c.probe_object : ""))],
+        ])}
+      </div>
+      <div>
+        <h3>Cluster</h3>
+        ${kv([
+          ["Gateway", esc(c.node_id)],
+          ["Listen", esc(c.nats.listen + ":" + c.nats.port)],
+          ["User", esc(c.nats.user || "—")],
+          ["Cluster", esc(c.nats.cluster_name || "—")],
+          ["Advertise", esc(c.nats.cluster_advertise || "—")],
+          ["Store", esc(c.nats.store_dir || "—")],
+          ["TLS", flag(c.nats.tls)],
+          ["Dashboard", esc((c.dashboard.listen || "—") + " · " + (c.dashboard.user || "—"))],
+          ["Certificate", esc(c.dashboard.cert || "—")],
+          ["Peers", peers],
+        ])}
+      </div>
+    </div>`;
+}
+async function loadConfig() {
+  const res = await fetch("/api/config");
+  if (!res.ok) return;
+  renderConfig(await res.json());
+}
 tick();
+loadConfig();
 setInterval(tick, 5000);
 </script>
 </body>

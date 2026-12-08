@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"cephfs-tiering/internal/backup"
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/membership"
@@ -198,8 +200,91 @@ func TestStartServesThePage(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	body, _ := io.ReadAll(res.Body)
-	if !strings.Contains(string(body), "Queued") {
+	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "Configuration") {
 		t.Fatalf("page %s", body)
+	}
+}
+
+func TestConfigViewShowsPoolsAndHidesSecrets(t *testing.T) {
+	const doc = `
+node_id: gw-1
+mount: /cern/home
+mounts:
+  - path: /dhome00
+    hot_pool: dhome00_data
+    cold_pool: dhome00_data_cold
+  - path: /dhome02
+    cold_pool: none
+hot_pool: cephfs_data
+cold_pool: cephfs_data_cold
+min_size: 1048576
+policy:
+  prefixes: ["a/alice", "b/bob"]
+  realtime:
+    min_bytes: 104857600
+  offline:
+    access_age: 720h
+archive:
+  endpoint: root://tape.example
+  token: s3cret-tape-token
+  uid: 4711
+  gid: 4711
+dashboard:
+  user: admin
+  password: dash-secret-value
+nats:
+  user: ceph
+  password: nats-secret-value
+`
+	var cfg config.Config
+	if err := yaml.Unmarshal([]byte(doc), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ApplyDefaults()
+	view := Describe(cfg)
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	for _, secret := range []string{"s3cret-tape-token", "dash-secret-value", "nats-secret-value", "password"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("config view contains %q", secret)
+		}
+	}
+	if !view.Archive.TokenSet {
+		t.Fatal("token flag")
+	}
+	if len(view.Filesystems) != 2 {
+		t.Fatalf("filesystems %+v", view.Filesystems)
+	}
+	home := view.Filesystems[0]
+	if home.Path != "/dhome00" || home.HotPool != "dhome00_data" || home.WarmPool != "dhome00_data_cold" || home.WarmDisabled {
+		t.Fatalf("dhome00 %+v", home)
+	}
+	off := view.Filesystems[1]
+	if off.Path != "/dhome02" || off.HotPool != "dhome02_data" || off.WarmPool != "" || !off.WarmDisabled {
+		t.Fatalf("dhome02 %+v", off)
+	}
+	if view.Policy.WholeMount || len(view.Policy.Prefixes) != 2 || view.Policy.OfflineAccessAge != "720h" {
+		t.Fatalf("policy %+v", view.Policy)
+	}
+	if view.MinIdle != "30s" || view.StableWindow != "2s" {
+		t.Fatalf("idle %q stable %q", view.MinIdle, view.StableWindow)
+	}
+	if view.Filesystems[0].TempDir != "/dhome00/.tiering/tmp" {
+		t.Fatal(view.Filesystems[0].TempDir)
+	}
+
+	h := &handler{node: cfg.NodeID, store: memstore.New(), cfg: cfg}
+	req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"warm_disabled":true`) {
+		t.Fatalf("body %s", rec.Body.String())
 	}
 }
 

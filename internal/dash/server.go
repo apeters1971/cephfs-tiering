@@ -34,21 +34,10 @@ func Start(ctx context.Context, cfg config.Config, st store.Store, log *slog.Log
 	if err != nil {
 		return "", err
 	}
-	h := &handler{node: cfg.NodeID, store: st}
+	h := &handler{node: cfg.NodeID, store: st, cfg: cfg}
 	srv := &http.Server{
-		Addr: cfg.Dashboard.Listen,
-		Handler: basicAuth(cfg.Dashboard.User, cfg.Dashboard.Password, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/stats" {
-				h.stats(w, r)
-				return
-			}
-			if r.URL.Path != "/" {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write(pageHTML)
-		})),
+		Addr:    cfg.Dashboard.Listen,
+		Handler: basicAuth(cfg.Dashboard.User, cfg.Dashboard.Password, h),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS12,
@@ -78,6 +67,27 @@ func Start(ctx context.Context, cfg config.Config, st store.Store, log *slog.Log
 type handler struct {
 	node  string
 	store store.Store
+	cfg   config.Config
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/api/stats":
+		h.stats(w, r)
+	case "/api/config":
+		h.showConfig(w, r)
+	case "/":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(pageHTML)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (h *handler) showConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(Describe(h.cfg))
 }
 
 func (h *handler) stats(w http.ResponseWriter, r *http.Request) {
