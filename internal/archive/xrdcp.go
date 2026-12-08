@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 // Xrdcp is the XRootD client. Bin defaults to xrdcp on PATH.
@@ -79,9 +80,29 @@ func (x Xrdcp) run(ctx context.Context, src, dst string) error {
 	cmd := exec.CommandContext(ctx, x.bin(), x.args(src, dst)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("xrdcp %s: %w (%s)", dst, err, out)
+		return fmt.Errorf("xrdcp %s: %w (%s)", redactAuthz(dst), err, redactAuthz(string(out)))
 	}
 	return nil
+}
+
+// redactAuthz hides the cold-storage token in errors. xrdcp is given the
+// URL with ?authz= set, and the process log must not keep that value.
+func redactAuthz(s string) string {
+	var b strings.Builder
+	rest := s
+	for {
+		i := strings.Index(rest, "authz=")
+		if i < 0 {
+			b.WriteString(rest)
+			return b.String()
+		}
+		b.WriteString(rest[:i])
+		b.WriteString("authz=REDACTED")
+		rest = rest[i+len("authz="):]
+		for len(rest) > 0 && rest[0] != '&' && rest[0] != ' ' && rest[0] != '\n' && rest[0] != ')' {
+			rest = rest[1:]
+		}
+	}
 }
 
 type unlinkOnClose struct{ *os.File }

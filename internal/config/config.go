@@ -125,6 +125,9 @@ type ArchiveConfig struct {
 	// Checksum is the xrdcp checksum compared on every transfer.
 	// Defaults to adler32; "none" turns the check off.
 	Checksum string `yaml:"checksum"`
+	// Token is an optional cold-storage bearer. When set, every tape URL
+	// passed to xrdcp gains ?authz=<token>. It is not written onto the file.
+	Token string `yaml:"token"`
 }
 
 // ArchivePolicy selects files for tape. AccessAge, ModifyAge, size, prefixes,

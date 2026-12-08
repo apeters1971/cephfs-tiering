@@ -45,7 +45,7 @@ The online close path only demotes. Fullness only demotes. Reconcile is what mov
 
 **By hand.** `cephfs-tiering migrate -to capacity` (alias `warm`) or `-to performance` (alias `hot`) queues one file and skips the size, extension, and age rules. `-to performance` copies it onto `hot_pool`. `enqueue` is a demotion onto the capacity pool. The gateway that owns the inode claims the record; this does not have to be the machine where the command was run.
 
-**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. The tape name is `archive.prefix` plus the path relative to the CephFS mount that holds it. With `mounts`, the mount's base name comes first (`/dhome03/a/alice/f` becomes `<prefix>/dhome03/a/alice/f`), so the mount base names must be distinct. The URL actually used is stored in `trusted.cephfs.tier.remote`, and a recall reads it from there. A stored URL that is not under `archive.endpoint` is ignored. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint.
+**Archive.** `archive.endpoint` is an XRootD URL. A file is copied there when the scan sees `user.cephfs.tier.archive`, when `migrate -to archive` (alias `cold`) is used, or when `policy.archive` matches. The tape name is `archive.prefix` plus the path relative to the CephFS mount that holds it. With `mounts`, the mount's base name comes first (`/dhome03/a/alice/f` becomes `<prefix>/dhome03/a/alice/f`), so the mount base names must be distinct. The URL actually used is stored in `trusted.cephfs.tier.remote`, and a recall reads it from there. A stored URL that is not under `archive.endpoint` is ignored. When `archive.token` is set, both the copy to tape and the recall append `?authz=<token>` to that URL for `xrdcp`. The token stays in the config and is not written onto the file. That policy is a combination: size, atime, mtime, path prefix, and filename prefix all have to match, and any one left at zero is not a constraint.
 
 The seal takes the `flock` and refuses a file that any gateway has open. The upload runs `xrdcp --cksum <archive.checksum>:source` (default `adler32`), so the tape copy is verified end to end; `checksum: none` turns that off. If the file's inode, size, or mtime changed during the upload, the attempt is retried. Otherwise the inode is given to `archive.uid`:`archive.gid` with mode `000` and no POSIX ACL, and only then are the previous uid, gid, mode, ACL, size, atime, and mtime stored in `trusted.cephfs.tier.*`. That namespace is readable and writable by root alone, so the file owner cannot choose the identity a recall restores. The open check and the stat are repeated after that. A change at that point restores the owner and drops the saved xattrs, and the file stays on disk. Only then is the file truncated to size 0. NFS and unprivileged CephFS clients get `EACCES` from then on. A writer that already holds a descriptor and writes between the last check and the truncate loses that write. The window is one stat and one truncate long.
 
@@ -294,6 +294,8 @@ archive:
   bin: xrdcp
   # Compared on every transfer by xrdcp --cksum <type>:source; none disables.
   checksum: adler32
+  # Optional. Appended to every tape URL as ?authz=<token>. Not stored on the file.
+  token: ""
 
 # One hpack archive per directory at this depth under the mount.
 # Level 2 is /cern/home/<letter>/<user>.

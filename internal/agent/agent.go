@@ -361,7 +361,8 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 			FS: a.fs, Store: a.store, Key: key, Rec: rec,
 			Mount: root, Name: a.tapeName(root, rec.Path),
 			Endpoint: a.cfg.Archive.Endpoint, Prefix: a.cfg.Archive.Prefix,
-			UID: a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
+			Token: a.cfg.Archive.Token,
+			UID:   a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
 			HotPool: a.cfg.HotPool, ColdPool: a.cfg.ColdPool,
 			Client: a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
 			Busy: func(ctx context.Context, dev, ino uint64) bool {

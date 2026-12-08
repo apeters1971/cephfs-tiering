@@ -90,6 +90,8 @@ archive:
   bin: xrdcp
   # Compared on every transfer by xrdcp --cksum <type>:source; none disables.
   checksum: adler32
+  # Optional. Appended to every tape URL as ?authz=<token>. Not stored on the file.
+  token: ""
 
 # One hpack archive per directory at this depth under the mount.
 # Level 2 is /cern/home/<letter>/<user>.

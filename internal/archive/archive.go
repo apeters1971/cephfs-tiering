@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -213,6 +214,22 @@ func RemoteName(endpoint, prefix, name string) (string, error) {
 	return strings.TrimRight(endpoint, "/") + "/" + prefix + "/" + name, nil
 }
 
+// WithAuthz appends the cold-storage token as ?authz=<token>. An empty
+// token leaves the URL unchanged. An authz already present is replaced,
+// so a recall uses the token from the current config.
+func WithAuthz(remote, token string) string {
+	if remote == "" || token == "" {
+		return remote
+	}
+	base, query, _ := strings.Cut(remote, "?")
+	q, err := url.ParseQuery(query)
+	if err != nil {
+		q = url.Values{}
+	}
+	q.Set("authz", token)
+	return base + "?" + q.Encode()
+}
+
 // OnTape reports the seal marker written after a successful upload.
 func OnTape(fs fsys.Ops, path string) bool {
 	v, err := fs.Xattr(path, XattrState)
@@ -258,9 +275,11 @@ type Request struct {
 	GID      int
 	HotPool  string
 	ColdPool string
-	Client   Client
-	Lease    time.Duration
-	NodeID   string
+	// Token is appended to the tape URL on each transfer. Empty skips it.
+	Token  string
+	Client Client
+	Lease  time.Duration
+	NodeID string
 	// Busy reports whether any gateway has the inode open.
 	Busy func(ctx context.Context, dev, ino uint64) bool
 }
@@ -627,6 +646,7 @@ func (r Request) num(name string) (int, error) {
 }
 
 func (r Request) upload(ctx context.Context, remote, path string) error {
+	remote = WithAuthz(remote, r.Token)
 	if p, ok := r.Client.(PathClient); ok {
 		return p.UploadPath(ctx, remote, path)
 	}
@@ -639,6 +659,7 @@ func (r Request) upload(ctx context.Context, remote, path string) error {
 }
 
 func (r Request) download(ctx context.Context, remote, path string) error {
+	remote = WithAuthz(remote, r.Token)
 	if p, ok := r.Client.(PathClient); ok {
 		return p.DownloadPath(ctx, remote, path)
 	}

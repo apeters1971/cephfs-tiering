@@ -60,6 +60,54 @@ func TestTaskShareSplitsTheClusterBudget(t *testing.T) {
 	}
 }
 
+func TestWithAuthzAppendsTheToken(t *testing.T) {
+	plain := "root://eos:1094//tape/a"
+	if got := WithAuthz(plain, ""); got != plain {
+		t.Fatalf("empty token changed the URL to %s", got)
+	}
+	if got := WithAuthz(plain, "sekret"); got != plain+"?authz=sekret" {
+		t.Fatalf("url %s", got)
+	}
+	if got := WithAuthz(plain+"?authz=old", "new"); got != plain+"?authz=new" {
+		t.Fatalf("replacement %s", got)
+	}
+	if redactAuthz("xrdcp "+plain+"?authz=sekret failed") != "xrdcp "+plain+"?authz=REDACTED failed" {
+		t.Fatal("token leaked into the error")
+	}
+}
+
+func TestTokenIsSentButNotStored(t *testing.T) {
+	fs, tape, req := sealSetup(t)
+	req.Token = "sekret"
+	if err := req.Do(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := fs.Xattr(req.Rec.Path, XattrRemote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, "authz") || strings.Contains(stored, "sekret") {
+		t.Fatalf("token was stored in %s", stored)
+	}
+	want := stored + "?authz=sekret"
+	if _, ok := tape.files[want]; !ok {
+		t.Fatalf("upload URL keys %v", keysOf(tape))
+	}
+	req.Rec.Target = record.TargetRecall
+	req.Rec.RecallTo = "capacity"
+	if err := req.restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func keysOf(tape *memTape) []string {
+	var keys []string
+	for k := range tape.files {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 func TestRemoteKeepsTheNamespace(t *testing.T) {
 	got, err := Remote("root://eos.example:1094", "/tape/fs", "/mnt/cephfs", "/mnt/cephfs/a/b.dat")
 	if err != nil {
