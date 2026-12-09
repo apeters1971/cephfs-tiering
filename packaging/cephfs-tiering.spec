@@ -1,7 +1,7 @@
 # Go 1.27 or newer must be on PATH. Enterprise Linux does not ship it.
 # The eBPF object is GPL-2.0-only: the kernel requires that license for the
 # helpers this probe calls. Userspace is shipped in the same package.
-%{!?pkgversion:%global pkgversion 0.1.12}
+%{!?pkgversion:%global pkgversion 0.1.13}
 %{!?pkgrelease:%global pkgrelease 1}
 %{!?_build_path:%global _build_path /usr/bin:/bin}
 # Go 1.25+ emits DWARF 5. debugedit on Rocky Linux 9 cannot read it, so the
@@ -42,7 +42,7 @@ export CGO_ENABLED=0
 # git for a stamp, which fails when the checkout has another owner. The
 # package release already carries the revision.
 export GOFLAGS="-mod=readonly -buildvcs=false"
-make build
+make build VERSION=%{version}-%{release}
 make bpf
 
 %install
@@ -70,6 +70,9 @@ install -D -m 0644 config.example.yaml %{buildroot}%{_sysconfdir}/cephfs-tiering
 %config(noreplace) %{_sysconfdir}/cephfs-tiering/config.yaml
 
 %changelog
+* Wed Dec 09 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.13-1
+- Show the running binary version on the dashboard.
+
 * Wed Dec 09 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.12-1
 - Recall onto a new file so the sealed stub keeps its pool, and count recalls apart from migrations.
 

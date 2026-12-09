@@ -20,6 +20,7 @@ import (
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/record"
 	"cephfs-tiering/internal/store/memstore"
+	"cephfs-tiering/internal/version"
 )
 
 func TestClusterTimelineAddsEveryGateway(t *testing.T) {
@@ -222,6 +223,9 @@ func TestStartServesThePage(t *testing.T) {
 	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "Configuration") {
 		t.Fatalf("page %s", body)
 	}
+	if !strings.Contains(string(body), `id="version-tag"`) || !strings.Contains(string(body), version.String()) {
+		t.Fatal("page does not show the running version")
+	}
 }
 
 func TestConfigViewShowsPoolsAndHidesSecrets(t *testing.T) {
@@ -289,6 +293,9 @@ nats:
 	}
 	if view.Policy.WholeMount || len(view.Policy.Prefixes) != 2 || view.Policy.OfflineAccessAge != "720h" {
 		t.Fatalf("policy %+v", view.Policy)
+	}
+	if view.Version != version.String() || view.Version == "" {
+		t.Fatalf("version %q", view.Version)
 	}
 	if view.MinIdle != "30s" || view.StableWindow != "2s" {
 		t.Fatalf("idle %q stable %q", view.MinIdle, view.StableWindow)

@@ -151,6 +151,16 @@
     color: var(--muted);
     white-space: nowrap;
   }
+  .ver {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-2);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 3px 8px;
+    white-space: nowrap;
+  }
 
   /* Navigation tabs */
   nav.tabs {
@@ -609,6 +619,7 @@
         <span class="brand-name">cephfs<span>-tiering</span></span>
         <span class="brand-sub" id="node-tag">connecting…</span>
       </div>
+      <span class="ver" id="version-tag" title="Version of the binary serving this page">__CT_VERSION__</span>
     </div>
 
     <nav class="tabs" role="tablist" aria-label="Dashboard sections">
@@ -1445,6 +1456,7 @@ async function tick() {
     errBox.style.display = "none";
 
     document.getElementById("node-tag").textContent = s.node || "gateway";
+    if (lastCfg && lastCfg.version) document.getElementById("version-tag").textContent = lastCfg.version;
     document.getElementById("cfg-node").textContent = s.node || "this gateway";
     const expectedGws = Math.max(
       (s.gateway_list || []).length,
@@ -1555,6 +1567,7 @@ function kv(rows) {
 function renderConfig(c) {
   lastCfg = c;
   const p = c.policy;
+  if (c.version) document.getElementById("version-tag").textContent = c.version;
   document.getElementById("cfg-node").textContent = c.node_id || "this gateway";
   document.getElementById("bk-disabled-banner").style.display = c.backup && !c.backup.enabled ? "flex" : "none";
 
@@ -1695,6 +1708,7 @@ function renderConfig(c) {
         </div>
         <div class="panel-body">
           ${kv([
+            ["Version", `<span class="mono">${esc(c.version || "—")}</span>`],
             ["Gateway ID", `<span class="mono">${esc(c.node_id)}</span>`],
             ["NATS client", `<span class="mono">${esc(c.nats.listen + ":" + c.nats.port)}</span>`],
             ["NATS user", `<span class="mono">${esc(c.nats.user || "—")}</span>`],

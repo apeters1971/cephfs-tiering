@@ -1,12 +1,14 @@
 package dash
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	_ "embed"
 	"encoding/json"
+	"html"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/store"
+	"cephfs-tiering/internal/version"
 )
 
 //go:embed page.html
@@ -49,7 +52,7 @@ func Start(ctx context.Context, cfg config.Config, st store.Store, log *slog.Log
 		return "", err
 	}
 	addr := ln.Addr().String()
-	log.Info("dashboard", "url", "https://"+addr, "user", cfg.Dashboard.User)
+	log.Info("dashboard", "url", "https://"+addr, "user", cfg.Dashboard.User, "version", version.String())
 	go func() {
 		<-ctx.Done()
 		shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -70,6 +73,12 @@ type handler struct {
 	cfg   config.Config
 }
 
+// page stamps the running version into the header before the browser
+// fetches /api/config.
+func page() []byte {
+	return bytes.ReplaceAll(pageHTML, []byte("__CT_VERSION__"), []byte(html.EscapeString(version.String())))
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/stats":
@@ -78,7 +87,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.showConfig(w, r)
 	case "/":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(pageHTML)
+		_, _ = w.Write(page())
 	default:
 		http.NotFound(w, r)
 	}

@@ -6,11 +6,13 @@ import (
 
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/policy"
+	"cephfs-tiering/internal/version"
 )
 
 // ConfigView is the configuration this gateway loaded, safe to show.
 // Passwords and the tape token are omitted.
 type ConfigView struct {
+	Version         string       `json:"version"`
 	NodeID          string       `json:"node_id"`
 	Mount           string       `json:"mount"`
 	Probe           string       `json:"probe"`
@@ -130,6 +132,7 @@ func Describe(cfg config.Config) ConfigView {
 		prefs = cfg.Policy.Prefixes
 	}
 	view := ConfigView{
+		Version:         version.String(),
 		NodeID:          cfg.NodeID,
 		Mount:           cfg.Mount,
 		Probe:           cfg.Probe,

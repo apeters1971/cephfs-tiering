@@ -15,12 +15,20 @@ endif
 
 .PHONY: test build bpf rpm
 
+# VERSION is stamped into the binary and shown on the dashboard.
+# The RPM build passes the package version and release.
+VERSION ?=
+LDFLAGS :=
+ifneq ($(strip $(VERSION)),)
+LDFLAGS := -X cephfs-tiering/internal/version.Version=$(VERSION)
+endif
+
 test:
 	$(GO) test ./...
 
 build:
 	mkdir -p bin
-	$(GO) build -o $(BIN) ./cmd/cephfs-tiering
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/cephfs-tiering
 
 # Compile the eBPF object on a Linux gateway. Requires clang, libbpf headers,
 # bpftool, and kernel BTF at /sys/kernel/btf/vmlinux.
