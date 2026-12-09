@@ -30,13 +30,13 @@ func TestClusterTimelineAddsEveryGateway(t *testing.T) {
 	if err := a.Bind(ctx, "gw-1", st); err != nil {
 		t.Fatal(err)
 	}
-	a.NoteTier(true, 10)
+	a.NoteTier(true, 10, false)
 	b := NewSeries()
 	if err := b.Bind(ctx, "gw-2", st); err != nil {
 		t.Fatal(err)
 	}
-	b.NoteTier(true, 20)
-	b.NoteTier(false, 1)
+	b.NoteTier(true, 20, false)
+	b.NoteTier(false, 1, false)
 	b.NoteBackup("incremental", 40)
 	restarted := NewSeries()
 	if err := restarted.Bind(ctx, "gw-1", st); err != nil {
@@ -51,7 +51,7 @@ func TestClusterTimelineAddsEveryGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := view.Timeline[len(view.Timeline)-1]
-	if last.OK != 2 || last.Fail != 1 || last.Bytes != 30 {
+	if last.OK != 2 || last.Fail != 1 || last.Bytes != 30 || last.Migrate != 2 || last.MigrateFail != 1 || last.Recall != 0 {
 		t.Fatalf("cluster %+v", last)
 	}
 	bk := view.BackupTimeline[len(view.BackupTimeline)-1]
@@ -62,14 +62,19 @@ func TestClusterTimelineAddsEveryGateway(t *testing.T) {
 
 func TestSeriesKeepsTheLatestBucket(t *testing.T) {
 	s := NewSeries()
-	s.NoteTier(true, 100)
-	s.NoteTier(false, 5)
+	s.NoteTier(true, 100, false)
+	s.NoteTier(false, 5, false)
+	s.NoteTier(true, 8, true)
+	s.NoteTier(false, 2, true)
 	s.NoteBackup("full", 1000)
 	s.NoteBackup("incremental", 40)
 	tier := s.Tier()
 	last := tier[len(tier)-1]
-	if last.OK != 1 || last.Fail != 1 || last.Bytes != 100 {
+	if last.OK != 2 || last.Fail != 2 || last.Bytes != 108 {
 		t.Fatalf("tier %+v", last)
+	}
+	if last.Migrate != 1 || last.MigrateFail != 1 || last.MigrateBytes != 100 || last.Recall != 1 || last.RecallBytes != 8 || last.RecallFail != 1 || last.RecallFailBytes != 2 {
+		t.Fatalf("split %+v", last)
 	}
 	back := s.Backup()
 	got := back[len(back)-1]

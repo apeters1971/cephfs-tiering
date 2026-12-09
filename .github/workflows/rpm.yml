@@ -56,7 +56,7 @@ jobs:
       - name: Build RPM
         run: packaging/build-rpm.sh
         env:
-          # Tags vX.Y.Z become the package version. Other commits stay 0.1.13
+          # Tags vX.Y.Z become the package version. Other commits stay 0.1.14
           # with a release of 0.git<sha>.
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 

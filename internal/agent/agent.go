@@ -104,7 +104,7 @@ func New(cfg config.Config, st store.Store, fs fsys.Ops, p probe.Probe, nc *nats
 
 // Activity receives migrations and backups finished on this gateway.
 type Activity interface {
-	NoteTier(ok bool, bytes int64)
+	NoteTier(ok bool, bytes int64, recall bool)
 	NoteBackup(kind string, bytes int64)
 }
 
@@ -113,9 +113,9 @@ func (a *Agent) SetActivity(act Activity) {
 	a.activity = act
 }
 
-func (a *Agent) noteTier(ok bool, n int64) {
+func (a *Agent) noteTier(ok bool, n int64, recall bool) {
 	if a.activity != nil {
-		a.activity.NoteTier(ok, n)
+		a.activity.NoteTier(ok, n, recall)
 	}
 }
 
@@ -396,7 +396,7 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 			return
 		}
 		a.log.Info("archived", "path", rec.Path, "target", rec.Target, "recall", rec.RecallTo)
-		a.noteTier(true, rec.Size)
+		a.noteTier(true, rec.Size, rec.ToRecall())
 		return
 	}
 	if rec.Promote() && hot == "" {
@@ -418,7 +418,7 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		return
 	}
 	a.log.Info("migrated", "path", rec.Path, "bytes", out.Size, "inode", out.Inode)
-	a.noteTier(true, out.Size)
+	a.noteTier(true, out.Size, false)
 }
 
 func (a *Agent) deps(key string, rec record.File) migrate.Deps {
@@ -583,7 +583,7 @@ func (a *Agent) release(ctx context.Context, key string, rec record.File, cause 
 		return
 	}
 	if failed {
-		a.noteTier(false, cur.Size)
+		a.noteTier(false, cur.Size, cur.ToRecall())
 	}
 }
 

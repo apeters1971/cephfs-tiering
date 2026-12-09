@@ -37,6 +37,9 @@
     --violet: #7c3aed;
     --violet-bg: #f5f3ff;
     --violet-bd: #ddd6fe;
+    --rose: #db2777;
+    --rose-bg: #fdf2f8;
+    --rose-bd: #fbcfe8;
     --chip-bg: #f1f5f9;
     --chip-bd: #e2e8f0;
     --grid: #e2e8f0;
@@ -79,6 +82,9 @@
     --violet: #a78bfa;
     --violet-bg: rgba(167, 139, 250, 0.14);
     --violet-bd: rgba(167, 139, 250, 0.35);
+    --rose: #f472b6;
+    --rose-bg: rgba(244, 114, 182, 0.14);
+    --rose-bd: rgba(244, 114, 182, 0.35);
     --chip-bg: #1e293b;
     --chip-bd: #334155;
     --grid: #1e293b;
@@ -435,6 +441,7 @@
   .pill.blue { background: var(--blue-bg); color: var(--blue); border-color: var(--blue-bd); }
   .pill.violet { background: var(--violet-bg); color: var(--violet); border-color: var(--violet-bd); }
   .pill.red { background: var(--red-bg); color: var(--red-ink); border-color: var(--red-bd); }
+  .pill.amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd); }
   .chips { display: flex; flex-wrap: wrap; gap: 5px; }
   .chip {
     font-family: var(--mono);
@@ -691,9 +698,9 @@
           <div class="legend-items">
             <span class="legend-item"><span class="dot round" style="background:var(--green)"></span>Healthy / Online</span>
             <span class="legend-item"><span class="dot round" style="background:var(--blue)"></span>Active migration</span>
-            <span class="legend-item"><span class="dot round" style="background:var(--amber)"></span>Warm pool disabled</span>
-            <span class="legend-item"><span class="dot round" style="background:var(--red)"></span>Offline / Error</span>
+            <span class="legend-item"><span class="dot round" style="background:var(--amber)"></span>Recall</span>
             <span class="legend-item"><span class="dot round" style="background:var(--violet)"></span>Tape archive flow</span>
+            <span class="legend-item"><span class="dot round" style="background:var(--red)"></span>Offline / Error</span>
           </div>
           <div>Hover any gateway or filesystem for details</div>
         </div>
@@ -1002,6 +1009,46 @@ function trunc(s, max) {
 /* =========================================================
    LIVE ARCHITECTURE DIAGRAM
    ========================================================= */
+function jobKind(target) {
+  const t = String(target || "");
+  if (t.startsWith("recall")) return "recall";
+  if (t.startsWith("backup:")) return "backup";
+  return "migrate";
+}
+function countKinds(jobs) {
+  const n = { migrate: 0, recall: 0, backup: 0 };
+  (jobs || []).forEach(j => { n[jobKind(j.target)]++; });
+  return n;
+}
+function cubic(x1, y1, x2, y2, dx) {
+  const mid = (y1 + y2) / 2;
+  const a = x1 + (dx || 0);
+  const b = x2 + (dx || 0);
+  return `M ${a.toFixed(1)} ${y1} C ${a.toFixed(1)} ${mid}, ${b.toFixed(1)} ${mid}, ${b.toFixed(1)} ${y2}`;
+}
+function paintFlow(d, color, reverse, width) {
+  const w = width || 2.2;
+  const cls = reverse ? "flow-line-rev" : "flow-line";
+  return `<path d="${d}" fill="none" stroke="${color}" stroke-width="${(w + 1.8).toFixed(1)}" opacity="0.16"/>` +
+    `<path class="${cls}" d="${d}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round"/>`;
+}
+function tierSplit(p) {
+  const known = (p.migrate || 0) + (p.migrate_fail || 0) + (p.recall || 0) + (p.recall_fail || 0) +
+    (p.migrate_bytes || 0) + (p.recall_bytes || 0) + (p.migrate_fail_bytes || 0) + (p.recall_fail_bytes || 0);
+  if (known > 0) {
+    return {
+      mig: p.migrate || 0, migB: p.migrate_bytes || 0,
+      migF: p.migrate_fail || 0, migFB: p.migrate_fail_bytes || 0,
+      rec: p.recall || 0, recB: p.recall_bytes || 0,
+      recF: p.recall_fail || 0, recFB: p.recall_fail_bytes || 0
+    };
+  }
+  return {
+    mig: p.ok || 0, migB: p.bytes || 0, migF: p.fail || 0, migFB: 0,
+    rec: 0, recB: 0, recF: 0, recFB: 0
+  };
+}
+
 function renderTopology() {
   const svg = document.getElementById("topo-svg");
   const s = lastStats;
@@ -1034,18 +1081,27 @@ function renderTopology() {
 
   /* Active moves grouped by gateway & by filesystem volume */
   const gwMoves = new Map();
-  const volActive = new Map();
-  let tapeFlow = false;
-  const tapeVols = new Set();
+  const volMigrate = new Map();
+  const volRecall = new Map();
+  let tapeArchive = false;
+  let tapeRecall = false;
+  const tapeArchiveVols = new Set();
+  const tapeRecallVols = new Set();
   activeTierFiles.forEach(f => {
     if (f.owner) {
       if (!gwMoves.has(f.owner)) gwMoves.set(f.owner, []);
       gwMoves.get(f.owner).push(f);
     }
-    volActive.set(f.vol, (volActive.get(f.vol) || 0) + 1);
-    if (f.target === "archive" || String(f.target).startsWith("recall")) {
-      tapeFlow = true;
-      tapeVols.add(f.vol);
+    if (jobKind(f.target) === "recall") {
+      volRecall.set(f.vol, (volRecall.get(f.vol) || 0) + 1);
+      tapeRecall = true;
+      tapeRecallVols.add(f.vol);
+    } else {
+      volMigrate.set(f.vol, (volMigrate.get(f.vol) || 0) + 1);
+      if (f.target === "archive") {
+        tapeArchive = true;
+        tapeArchiveVols.add(f.vol);
+      }
     }
   });
   activeBkFiles.forEach(b => {
@@ -1123,17 +1179,17 @@ function renderTopology() {
     const cx = gwStartX + i * (gwW + gwGap) + gwW / 2;
     const y1 = gwY + gwH;
     const y2 = busY;
-    const midY = (y1 + y2) / 2;
-    const busy = g.live && ((g.active || 0) > 0 || (gwMoves.get(g.id) || []).length > 0);
+    const kinds = countKinds(gwMoves.get(g.id));
+    const migrating = (g.active || 0) > 0 || kinds.migrate > 0;
+    const recalling = kinds.recall > 0;
     const tx = Math.max(busX + 26, Math.min(busX + busW - 26, cx));
-    const d = `M ${cx.toFixed(1)} ${y1} C ${cx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${y2}`;
     if (!g.live) {
-      out += `<path d="${d}" fill="none" stroke="var(--red)" stroke-width="1.6" stroke-dasharray="4 4" opacity="0.65"/>`;
-    } else if (busy) {
-      out += `<path d="${d}" fill="none" stroke="var(--blue)" stroke-width="4" opacity="0.16"/>`;
-      out += `<path class="flow-line" d="${d}" fill="none" stroke="var(--blue)" stroke-width="2.2" stroke-linecap="round"/>`;
+      out += `<path d="${cubic(cx, y1, tx, y2, 0)}" fill="none" stroke="var(--red)" stroke-width="1.6" stroke-dasharray="4 4" opacity="0.65"/>`;
+    } else if (migrating || recalling) {
+      if (migrating) out += paintFlow(cubic(cx, y1, tx, y2, recalling ? -3 : 0), "var(--blue)", false, 2.2);
+      if (recalling) out += paintFlow(cubic(cx, y1, tx, y2, migrating ? 3 : 0), "var(--amber)", true, 2.2);
     } else {
-      out += `<path d="${d}" fill="none" stroke="var(--green)" stroke-width="1.5" opacity="0.45"/>`;
+      out += `<path d="${cubic(cx, y1, tx, y2, 0)}" fill="none" stroke="var(--green)" stroke-width="1.5" opacity="0.45"/>`;
     }
   });
 
@@ -1142,19 +1198,22 @@ function renderTopology() {
     const cx = fsStartX + i * (fsW + fsGap) + fsW / 2;
     const y1 = busY + busH;
     const y2 = fsY;
-    const midY = (y1 + y2) / 2;
     const vs = byVol[i] || byVol[String(i)] || { queued: 0, running: 0, executed: 0, failed: 0, bytes: 0 };
-    const isActive = (vs.running || 0) > 0 || (volActive.get(i) || 0) > 0;
+    const recallsHere = volRecall.get(i) || 0;
+    const migratesHere = volMigrate.get(i) || 0;
+    const moving = (vs.running || 0) > 0 || migratesHere > 0 || recallsHere > 0;
     const hasErr = (vs.failed || 0) > 0;
     const sx = Math.max(busX + 34, Math.min(busX + busW - 34, cx));
-    const d = `M ${sx.toFixed(1)} ${y1} C ${sx.toFixed(1)} ${midY}, ${cx.toFixed(1)} ${midY}, ${cx.toFixed(1)} ${y2}`;
-    if (isActive) {
-      out += `<path d="${d}" fill="none" stroke="var(--blue)" stroke-width="4.5" opacity="0.16"/>`;
-      out += `<path class="flow-line" d="${d}" fill="none" stroke="var(--blue)" stroke-width="2.4" stroke-linecap="round"/>`;
-    } else if (hasErr) {
-      out += `<path d="${d}" fill="none" stroke="var(--red)" stroke-width="1.8" opacity="0.7"/>`;
-    } else {
-      out += `<path d="${d}" fill="none" stroke="var(--green)" stroke-width="1.5" opacity="0.42"/>`;
+    if (moving && (migratesHere > 0 || recallsHere === 0)) {
+      out += paintFlow(cubic(sx, y1, cx, y2, recallsHere ? -3 : 0), "var(--blue)", false, 2.4);
+    }
+    if (recallsHere > 0) {
+      out += paintFlow(cubic(sx, y1, cx, y2, migratesHere ? 3 : 0), "var(--amber)", true, 2.4);
+    }
+    if (!moving && hasErr) {
+      out += `<path d="${cubic(sx, y1, cx, y2, 0)}" fill="none" stroke="var(--red)" stroke-width="1.8" opacity="0.7"/>`;
+    } else if (!moving) {
+      out += `<path d="${cubic(sx, y1, cx, y2, 0)}" fill="none" stroke="var(--green)" stroke-width="1.5" opacity="0.42"/>`;
     }
   });
 
@@ -1164,14 +1223,13 @@ function renderTopology() {
       const cx = fsStartX + i * (fsW + fsGap) + fsW / 2;
       const y1 = fsY + fsH;
       const y2 = tapeY;
-      const midY = (y1 + y2) / 2;
       const tx = Math.max(tapeX + 40, Math.min(tapeX + tapeW - 40, cx));
-      const d = `M ${cx.toFixed(1)} ${y1} C ${cx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${midY}, ${tx.toFixed(1)} ${y2}`;
-      if (tapeVols.has(i)) {
-        out += `<path d="${d}" fill="none" stroke="var(--violet)" stroke-width="4.5" opacity="0.18"/>`;
-        out += `<path class="flow-line" d="${d}" fill="none" stroke="var(--violet)" stroke-width="2.4" stroke-linecap="round"/>`;
-      } else {
-        out += `<path d="${d}" fill="none" stroke="var(--wire)" stroke-width="1.2" stroke-dasharray="3 4" opacity="0.75"/>`;
+      const archiving = tapeArchiveVols.has(i);
+      const recalling = tapeRecallVols.has(i);
+      if (archiving) out += paintFlow(cubic(cx, y1, tx, y2, recalling ? -3 : 0), "var(--violet)", false, 2.4);
+      if (recalling) out += paintFlow(cubic(cx, y1, tx, y2, archiving ? 3 : 0), "var(--amber)", true, 2.4);
+      if (!archiving && !recalling) {
+        out += `<path d="${cubic(cx, y1, tx, y2, 0)}" fill="none" stroke="var(--wire)" stroke-width="1.2" stroke-dasharray="3 4" opacity="0.75"/>`;
       }
     });
   }
@@ -1181,30 +1239,47 @@ function renderTopology() {
   const exportPath = (c && c.mount) || "/cern/home";
   const clusterName = (c && c.nats && c.nats.cluster_name) || "jetstream";
   const tlsText = (c && c.nats && c.nats.tls) ? "mTLS" : "local";
+  const recallNow = activeTierFiles.filter(f => jobKind(f.target) === "recall").length;
+  const moveNow = activeTierFiles.length - recallNow;
+  const busBits = [];
+  if (recallNow) busBits.push(`${recallNow} recalling`);
+  if (moveNow) busBits.push(`${moveNow} moving`);
+  busBits.push(`${s ? s.tiering.queued : 0} queued`);
+  const busLabel = activeTierFiles.length ? busBits.join(" · ") : `${s ? s.tiering.queued : 0} queued · idle`;
+  const busInk = activeTierFiles.length ? (moveNow ? "var(--blue)" : "var(--amber)") : "var(--muted)";
   out += `<g class="topo-node" data-kind="bus">
     <rect class="node-box" x="${busX}" y="${busY}" width="${busW}" height="${busH}" rx="11" fill="var(--surface)" stroke="${busColor}" stroke-width="1.5"/>
     <circle cx="${busX + 18}" cy="${busY + busH / 2}" r="4.5" fill="${busColor}"/>
     ${liveGws > 0 ? `<circle class="live-halo" cx="${busX + 18}" cy="${busY + busH / 2}" r="4.5" fill="${busColor}"/>` : ""}
     <text x="${busX + 32}" y="${busY + 23}" fill="var(--ink)" font-size="12.5" font-weight="650">NATS JetStream KV</text>
     <text x="${busX + 162}" y="${busY + 23}" fill="var(--muted)" font-size="11.5" font-family="var(--mono)">${esc(clusterName)} · ${esc(tlsText)} · export ${esc(exportPath)}</text>
-    <text x="${busX + busW - 16}" y="${busY + 23}" text-anchor="end" fill="${activeTierFiles.length ? "var(--blue)" : "var(--muted)"}" font-size="11.5" font-weight="650" font-family="var(--mono)">${activeTierFiles.length ? `${activeTierFiles.length} moving · ${s.tiering.queued} queued` : `${s ? s.tiering.queued : 0} queued · idle`}</text>
+    <text x="${busX + busW - 16}" y="${busY + 23}" text-anchor="end" fill="${busInk}" font-size="11.5" font-weight="650" font-family="var(--mono)">${esc(busLabel)}</text>
   </g>`;
 
   /* ---- Gateway Nodes ---- */
   gws.forEach((g, i) => {
     const x = gwStartX + i * (gwW + gwGap);
     const gwJobs = gwMoves.get(g.id) || [];
-    const busy = g.live && ((g.active || 0) > 0 || gwJobs.length > 0);
-    const stroke = !g.live ? "var(--red)" : (busy ? "var(--blue)" : "var(--green)");
-    const dotCol = !g.live ? "var(--red)" : (busy ? "var(--blue)" : "var(--green)");
-    const tint = !g.live ? "var(--red-bg)" : (busy ? "var(--blue-bg)" : "var(--surface)");
+    const kinds = countKinds(gwJobs);
+    const migrating = (g.active || 0) > 0 || kinds.migrate > 0;
+    const recalling = kinds.recall > 0;
+    const backing = kinds.backup > 0;
+    const busy = g.live && (migrating || recalling || backing);
+    const accent = recalling && !migrating ? "var(--amber)" : "var(--blue)";
+    const accentBg = recalling && !migrating ? "var(--amber-bg)" : "var(--blue-bg)";
+    const stroke = !g.live ? "var(--red)" : (busy ? accent : "var(--green)");
+    const dotCol = !g.live ? "var(--red)" : (busy ? accent : "var(--green)");
+    const tint = !g.live ? "var(--red-bg)" : (busy ? accentBg : "var(--surface)");
     const cap = g.max_tasks || 1;
-    const loadPct = Math.min(1, (g.active || 0) / cap);
+    const loadPct = Math.min(1, ((g.active || 0) || (recalling ? kinds.recall : 0)) / cap);
     const barW = gwW - 24;
     const label = short[i] || g.id;
-    const statusTxt = !g.live
-      ? "OFFLINE"
-      : ((g.active || 0) > 0 ? `${g.active}/${g.max_tasks} active` : (gwJobs.length ? "backup" : "idle"));
+    let statusTxt = "idle";
+    if (!g.live) statusTxt = "OFFLINE";
+    else if (recalling && !migrating && !backing) statusTxt = kinds.recall === 1 ? "recall" : `${kinds.recall} recalls`;
+    else if (backing && !migrating && !recalling) statusTxt = "backup";
+    else if (migrating && recalling) statusTxt = `${kinds.migrate} move · ${kinds.recall} recall`;
+    else if (migrating) statusTxt = `${g.active || kinds.migrate}/${g.max_tasks} active`;
 
     out += `<g class="topo-node" data-kind="gw" data-idx="${i}">
       <rect class="node-box" x="${x}" y="${gwY}" width="${gwW}" height="${gwH}" rx="10" fill="${tint}" stroke="${stroke}" stroke-width="${g.self || busy || !g.live ? "1.8" : "1.3"}"/>
@@ -1214,8 +1289,8 @@ function renderTopology() {
       <text x="${x + 26}" y="${gwY + 27}" fill="var(--ink)" font-size="13" font-weight="700" font-family="var(--mono)">${esc(trunc(label, Math.max(6, Math.floor((gwW - 36) / 8))))}</text>
       ${g.self ? `<rect x="${x + gwW - 36}" y="${gwY + 14}" width="26" height="16" rx="8" fill="var(--green-bg)" stroke="var(--green-bd)"/><text x="${x + gwW - 23}" y="${gwY + 25}" text-anchor="middle" fill="var(--green-ink)" font-size="9.5" font-weight="700">ME</text>` : ""}
       <rect x="${x + 12}" y="${gwY + 41}" width="${barW}" height="6" rx="3" fill="var(--line)"/>
-      ${g.live && loadPct > 0 ? `<rect x="${x + 12}" y="${gwY + 41}" width="${Math.max(8, Math.round(barW * loadPct))}" height="6" rx="3" fill="var(--blue)"/>` : ""}
-      <text x="${x + 12}" y="${gwY + 67}" fill="${!g.live ? "var(--red-ink)" : (busy ? "var(--blue)" : "var(--muted)")}" font-size="11" font-weight="${!g.live || busy ? "700" : "500"}" font-family="var(--mono)">${esc(statusTxt)}</text>
+      ${g.live && loadPct > 0 ? `<rect x="${x + 12}" y="${gwY + 41}" width="${Math.max(8, Math.round(barW * loadPct))}" height="6" rx="3" fill="${accent}"/>` : ""}
+      <text x="${x + 12}" y="${gwY + 67}" fill="${!g.live ? "var(--red-ink)" : (busy ? accent : "var(--muted)")}" font-size="11" font-weight="${!g.live || busy ? "700" : "500"}" font-family="var(--mono)">${esc(statusTxt)}</text>
       <text x="${x + gwW - 12}" y="${gwY + 67}" text-anchor="end" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${g.live ? (g.demand ? g.demand + "q" : fmtAgeMs(g.age_ms).replace(" ago", "")) : ""}</text>
     </g>`;
   });
@@ -1224,13 +1299,17 @@ function renderTopology() {
   fss.forEach((fs, i) => {
     const x = fsStartX + i * (fsW + fsGap);
     const vs = byVol[i] || byVol[String(i)] || { queued: 0, running: 0, executed: 0, failed: 0, bytes: 0 };
-    const isActive = (vs.running || 0) > 0 || (volActive.get(i) || 0) > 0;
+    const recallsHere = volRecall.get(i) || 0;
+    const migratesHere = volMigrate.get(i) || 0;
+    const isActive = (vs.running || 0) > 0 || migratesHere > 0 || recallsHere > 0;
+    const recallOnly = recallsHere > 0 && migratesHere === 0;
     const hasErr = (vs.failed || 0) > 0;
-    const stroke = hasErr ? "var(--red)" : (isActive ? "var(--blue)" : "var(--green)");
-    const dotCol = hasErr ? "var(--red)" : (isActive ? "var(--blue)" : "var(--green)");
-    const badgeTxt = hasErr ? `${vs.failed} err` : (isActive ? `${vs.running || volActive.get(i)} active` : "ok");
-    const badgeFill = hasErr ? "var(--red-bg)" : (isActive ? "var(--blue-bg)" : "var(--green-bg)");
-    const badgeInk = hasErr ? "var(--red-ink)" : (isActive ? "var(--blue)" : "var(--green-ink)");
+    const accent = recallOnly ? "var(--amber)" : "var(--blue)";
+    const stroke = hasErr ? "var(--red)" : (isActive ? accent : "var(--green)");
+    const dotCol = hasErr ? "var(--red)" : (isActive ? accent : "var(--green)");
+    const badgeTxt = hasErr ? `${vs.failed} err` : (recallOnly ? `${recallsHere} recall` : (isActive ? `${vs.running || migratesHere} active` : "ok"));
+    const badgeFill = hasErr ? "var(--red-bg)" : (recallOnly ? "var(--amber-bg)" : (isActive ? "var(--blue-bg)" : "var(--green-bg)"));
+    const badgeInk = hasErr ? "var(--red-ink)" : (recallOnly ? "var(--amber)" : (isActive ? "var(--blue)" : "var(--green-ink)"));
     const badgeW = Math.max(36, badgeTxt.length * 6.8 + 12);
     const maxPoolChars = Math.max(10, Math.floor((fsW - 84) / 6.7));
     const innerW = fsW - 22;
@@ -1263,12 +1342,14 @@ function renderTopology() {
   /* ---- Cold / Tape Archive Node ---- */
   if (hasTape) {
     const polOn = !!(c.policy && c.policy.archive_enabled);
-    const stroke = tapeFlow ? "var(--violet)" : (polOn ? "var(--violet-bd)" : "var(--line-2)");
+    const tapeLive = tapeArchive || tapeRecall;
+    const tapeAccent = tapeRecall && !tapeArchive ? "var(--amber)" : "var(--violet)";
+    const stroke = tapeLive ? tapeAccent : (polOn ? "var(--violet-bd)" : "var(--line-2)");
     const endpoint = c.archive.endpoint + (c.archive.prefix || "");
     out += `<g class="topo-node" data-kind="tape">
-      <rect class="node-box" x="${tapeX}" y="${tapeY}" width="${tapeW}" height="${tapeH}" rx="11" fill="${tapeFlow ? "var(--violet-bg)" : "var(--surface)"}" stroke="${stroke}" stroke-width="${tapeFlow ? "1.8" : "1.3"}"/>
-      <circle cx="${tapeX + 20}" cy="${tapeY + tapeH / 2}" r="5" fill="var(--violet)"/>
-      ${tapeFlow ? `<circle class="live-halo" cx="${tapeX + 20}" cy="${tapeY + tapeH / 2}" r="5" fill="var(--violet)"/>` : ""}
+      <rect class="node-box" x="${tapeX}" y="${tapeY}" width="${tapeW}" height="${tapeH}" rx="11" fill="${tapeLive ? (tapeRecall && !tapeArchive ? "var(--amber-bg)" : "var(--violet-bg)") : "var(--surface)"}" stroke="${stroke}" stroke-width="${tapeLive ? "1.8" : "1.3"}"/>
+      <circle cx="${tapeX + 20}" cy="${tapeY + tapeH / 2}" r="5" fill="${tapeAccent}"/>
+      ${tapeLive ? `<circle class="live-halo" cx="${tapeX + 20}" cy="${tapeY + tapeH / 2}" r="5" fill="${tapeAccent}"/>` : ""}
       <text x="${tapeX + 35}" y="${tapeY + 24}" fill="var(--ink)" font-size="13" font-weight="700">Cold Archive (Tape / XRootD)</text>
       <text x="${tapeX + 35}" y="${tapeY + 41}" fill="var(--muted)" font-size="11" font-family="var(--mono)">${esc(trunc(endpoint, 58))}</text>
       <text x="${tapeX + tapeW - 16}" y="${tapeY + 24}" text-anchor="end" fill="var(--violet)" font-size="11" font-weight="700" font-family="var(--mono)">${polOn ? "POLICY ON" : "MANUAL ONLY"}</text>
@@ -1392,30 +1473,43 @@ function drawChart(svgId, points, series, opts) {
 
 function renderTierChart(points) {
   const isBytes = tierMetric === "bytes";
-  const done = points.reduce((n, p) => n + (p.ok || 0), 0);
-  const bad = points.reduce((n, p) => n + (p.fail || 0), 0);
-  const moved = points.reduce((n, p) => n + (p.bytes || 0), 0);
+  const parts = points.map(tierSplit);
+  const sum = (k) => parts.reduce((n, p) => n + p[k], 0);
   document.getElementById("tier-note").textContent =
-    `${fmt.format(done)} finished · ${fmt.format(bad)} failed · ${bytes(moved)} moved in the last 24h`;
+    `${fmt.format(sum("mig"))} migrated · ${fmt.format(sum("rec"))} recalled · ` +
+    `${fmt.format(sum("migF"))} failed migrations · ${fmt.format(sum("recF"))} failed recalls · ` +
+    `${bytes(sum("migB") + sum("recB"))} moved in the last 24h`;
 
-  document.getElementById("tier-legend").innerHTML = isBytes
-    ? `<span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Bytes migrated</span>`
-    : `<span class="legend-item"><span class="dot" style="background:var(--green)"></span>Finished</span>
-       <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed</span>`;
+  document.getElementById("tier-legend").innerHTML =
+    `<span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Migration</span>
+     <span class="legend-item"><span class="dot" style="background:var(--amber)"></span>Recall</span>
+     <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed migration</span>
+     <span class="legend-item"><span class="dot" style="background:var(--rose)"></span>Failed recall</span>`;
 
   const series = isBytes
-    ? [{ color: "var(--blue)", val: p => p.bytes }]
+    ? [
+        { color: "var(--blue)", val: p => tierSplit(p).migB },
+        { color: "var(--amber)", val: p => tierSplit(p).recB },
+        { color: "var(--red)", val: p => tierSplit(p).migFB },
+        { color: "var(--rose)", val: p => tierSplit(p).recFB }
+      ]
     : [
-        { color: "var(--green)", val: p => p.ok },
-        { color: "var(--red)", val: p => p.fail }
+        { color: "var(--blue)", val: p => tierSplit(p).mig },
+        { color: "var(--amber)", val: p => tierSplit(p).rec },
+        { color: "var(--red)", val: p => tierSplit(p).migF },
+        { color: "var(--rose)", val: p => tierSplit(p).recF }
       ];
   drawChart("tier-chart", points, series, {
     isBytes,
     emptyText: "No migrations recorded in the last 24 hours",
-    tip: p => `<div class="tt-title">${shortClock(p.at)} – ${shortClock(p.at + 900)}</div>` +
-      `<div class="tt-row"><span>Finished</span><strong>${fmt.format(p.ok || 0)}</strong></div>` +
-      `<div class="tt-row"><span>Failed</span><strong>${fmt.format(p.fail || 0)}</strong></div>` +
-      `<div class="tt-row"><span>Moved</span><strong>${bytes(p.bytes || 0)}</strong></div>`
+    tip: p => {
+      const t = tierSplit(p);
+      return `<div class="tt-title">${shortClock(p.at)} – ${shortClock(p.at + 900)}</div>` +
+        `<div class="tt-row"><span>Migration</span><strong>${fmt.format(t.mig)} · ${bytes(t.migB)}</strong></div>` +
+        `<div class="tt-row"><span>Recall</span><strong>${fmt.format(t.rec)} · ${bytes(t.recB)}</strong></div>` +
+        `<div class="tt-row"><span>Failed migration</span><strong>${fmt.format(t.migF)} · ${bytes(t.migFB)}</strong></div>` +
+        `<div class="tt-row"><span>Failed recall</span><strong>${fmt.format(t.recF)} · ${bytes(t.recFB)}</strong></div>`;
+    }
   });
 }
 
@@ -1442,7 +1536,7 @@ function targetPill(t) {
   const s = String(t || "cold");
   if (s === "hot") return `<span class="pill blue">hot</span>`;
   if (s === "archive") return `<span class="pill violet">tape</span>`;
-  if (s.startsWith("recall")) return `<span class="pill on">${esc(s)}</span>`;
+  if (s.startsWith("recall")) return `<span class="pill amber">${esc(s)}</span>`;
   return `<span class="pill off">warm</span>`;
 }
 
@@ -1496,7 +1590,12 @@ async function tick() {
     renderTierChart(s.timeline || []);
 
     const activeTier = s.tiering.active || [];
-    document.getElementById("active-tier-pill").textContent = `${activeTier.length} active`;
+    const recallOnly = activeTier.length > 0 && activeTier.every(f => jobKind(f.target) === "recall");
+    const activePill = document.getElementById("active-tier-pill");
+    activePill.textContent = recallOnly
+      ? `${activeTier.length} recall${activeTier.length === 1 ? "" : "s"}`
+      : `${activeTier.length} active`;
+    activePill.className = "pill " + (recallOnly ? "amber" : "blue");
     document.getElementById("tier-active").innerHTML = activeTier.length
       ? activeTier.map(f => `<tr>
           <td class="path-cell">${esc(f.path)}</td>

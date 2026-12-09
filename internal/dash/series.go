@@ -19,23 +19,39 @@ const (
 // Point is one 15-minute step of the cluster timeline. Older steps fall
 // out of the 24-hour window.
 type Point struct {
-	At    int64 `json:"at"`
-	OK    int   `json:"ok"`
-	Fail  int   `json:"fail"`
-	Bytes int64 `json:"bytes"`
-	Full  int   `json:"full,omitempty"`
-	Incr  int   `json:"incr,omitempty"`
-	Merge int   `json:"merge,omitempty"`
+	At               int64 `json:"at"`
+	OK               int   `json:"ok"`
+	Fail             int   `json:"fail"`
+	Bytes            int64 `json:"bytes"`
+	Migrate          int   `json:"migrate,omitempty"`
+	MigrateBytes     int64 `json:"migrate_bytes,omitempty"`
+	MigrateFail      int   `json:"migrate_fail,omitempty"`
+	MigrateFailBytes int64 `json:"migrate_fail_bytes,omitempty"`
+	Recall           int   `json:"recall,omitempty"`
+	RecallBytes      int64 `json:"recall_bytes,omitempty"`
+	RecallFail       int   `json:"recall_fail,omitempty"`
+	RecallFailBytes  int64 `json:"recall_fail_bytes,omitempty"`
+	Full             int   `json:"full,omitempty"`
+	Incr             int   `json:"incr,omitempty"`
+	Merge            int   `json:"merge,omitempty"`
 }
 
 type cell struct {
-	at    int64
-	ok    int
-	fail  int
-	bytes int64
-	full  int
-	incr  int
-	merge int
+	at               int64
+	ok               int
+	fail             int
+	bytes            int64
+	migrate          int
+	migrateBytes     int64
+	migrateFail      int
+	migrateFailBytes int64
+	recall           int
+	recallBytes      int64
+	recallFail       int
+	recallFailBytes  int64
+	full             int
+	incr             int
+	merge            int
 }
 
 // Series is one gateway's contribution to the shared timeline. Bind writes
@@ -81,8 +97,10 @@ func (s *Series) Bind(ctx context.Context, node string, st store.Store) error {
 	return nil
 }
 
-// NoteTier records one finished migration and publishes the gateway's timeline.
-func (s *Series) NoteTier(ok bool, bytes int64) {
+// NoteTier records one finished migration or recall and publishes the timeline.
+// recall is true when the file came back from tape. Older buckets that only
+// stored a combined total are treated as migrations.
+func (s *Series) NoteTier(ok bool, bytes int64, recall bool) {
 	if s == nil {
 		return
 	}
@@ -90,13 +108,43 @@ func (s *Series) NoteTier(ok bool, bytes int64) {
 	defer s.mu.Unlock()
 	c := &s.tier[index(time.Now())]
 	stamp(c)
+	adoptLegacy(c)
 	if ok {
 		c.ok++
 		c.bytes += bytes
+		if recall {
+			c.recall++
+			c.recallBytes += bytes
+		} else {
+			c.migrate++
+			c.migrateBytes += bytes
+		}
 	} else {
 		c.fail++
+		if recall {
+			c.recallFail++
+			c.recallFailBytes += bytes
+		} else {
+			c.migrateFail++
+			c.migrateFailBytes += bytes
+		}
 	}
 	s.publish()
+}
+
+// adoptLegacy copies a bucket written before migrations and recalls were
+// counted apart. Those totals were pool and tape moves, so they become
+// migrations. A bucket that already has a split is left as it is.
+func adoptLegacy(c *cell) {
+	if c.migrate+c.migrateFail+c.recall+c.recallFail != 0 {
+		return
+	}
+	if c.migrateBytes+c.recallBytes+c.migrateFailBytes+c.recallFailBytes != 0 {
+		return
+	}
+	c.migrate = c.ok
+	c.migrateFail = c.fail
+	c.migrateBytes = c.bytes
 }
 
 // NoteBackup records one finished archive and publishes the gateway's timeline.
@@ -148,6 +196,14 @@ func (s *Series) points(tier bool) []Point {
 			p.OK = c.ok
 			p.Fail = c.fail
 			p.Bytes = c.bytes
+			p.Migrate = c.migrate
+			p.MigrateBytes = c.migrateBytes
+			p.MigrateFail = c.migrateFail
+			p.MigrateFailBytes = c.migrateFailBytes
+			p.Recall = c.recall
+			p.RecallBytes = c.recallBytes
+			p.RecallFail = c.recallFail
+			p.RecallFailBytes = c.recallFailBytes
 			p.Full = c.full
 			p.Incr = c.incr
 			p.Merge = c.merge
@@ -186,13 +242,21 @@ func (s *Series) publish() {
 }
 
 type savedCell struct {
-	At    int64 `json:"at"`
-	OK    int   `json:"ok"`
-	Fail  int   `json:"fail"`
-	Bytes int64 `json:"bytes"`
-	Full  int   `json:"full,omitempty"`
-	Incr  int   `json:"incr,omitempty"`
-	Merge int   `json:"merge,omitempty"`
+	At               int64 `json:"at"`
+	OK               int   `json:"ok"`
+	Fail             int   `json:"fail"`
+	Bytes            int64 `json:"bytes"`
+	Migrate          int   `json:"migrate,omitempty"`
+	MigrateBytes     int64 `json:"migrate_bytes,omitempty"`
+	MigrateFail      int   `json:"migrate_fail,omitempty"`
+	MigrateFailBytes int64 `json:"migrate_fail_bytes,omitempty"`
+	Recall           int   `json:"recall,omitempty"`
+	RecallBytes      int64 `json:"recall_bytes,omitempty"`
+	RecallFail       int   `json:"recall_fail,omitempty"`
+	RecallFailBytes  int64 `json:"recall_fail_bytes,omitempty"`
+	Full             int   `json:"full,omitempty"`
+	Incr             int   `json:"incr,omitempty"`
+	Merge            int   `json:"merge,omitempty"`
 }
 
 type saved struct {
@@ -208,6 +272,10 @@ func export(cells [slots]cell) []savedCell {
 		}
 		out = append(out, savedCell{
 			At: c.at, OK: c.ok, Fail: c.fail, Bytes: c.bytes,
+			Migrate: c.migrate, MigrateBytes: c.migrateBytes,
+			MigrateFail: c.migrateFail, MigrateFailBytes: c.migrateFailBytes,
+			Recall: c.recall, RecallBytes: c.recallBytes,
+			RecallFail: c.recallFail, RecallFailBytes: c.recallFailBytes,
 			Full: c.full, Incr: c.incr, Merge: c.merge,
 		})
 	}
@@ -228,7 +296,14 @@ func (d saved) cells(tier bool) [slots]cell {
 		if idx < 0 {
 			idx += slots
 		}
-		out[idx] = cell{at: c.At, ok: c.OK, fail: c.Fail, bytes: c.Bytes, full: c.Full, incr: c.Incr, merge: c.Merge}
+		out[idx] = cell{
+			at: c.At, ok: c.OK, fail: c.Fail, bytes: c.Bytes,
+			migrate: c.Migrate, migrateBytes: c.MigrateBytes,
+			migrateFail: c.MigrateFail, migrateFailBytes: c.MigrateFailBytes,
+			recall: c.Recall, recallBytes: c.RecallBytes,
+			recallFail: c.RecallFail, recallFailBytes: c.RecallFailBytes,
+			full: c.Full, incr: c.Incr, merge: c.Merge,
+		}
 	}
 	return out
 }
@@ -278,6 +353,14 @@ func add(dst []Point, cells []savedCell) {
 		p.OK += c.OK
 		p.Fail += c.Fail
 		p.Bytes += c.Bytes
+		p.Migrate += c.Migrate
+		p.MigrateBytes += c.MigrateBytes
+		p.MigrateFail += c.MigrateFail
+		p.MigrateFailBytes += c.MigrateFailBytes
+		p.Recall += c.Recall
+		p.RecallBytes += c.RecallBytes
+		p.RecallFail += c.RecallFail
+		p.RecallFailBytes += c.RecallFailBytes
 		p.Full += c.Full
 		p.Incr += c.Incr
 		p.Merge += c.Merge
