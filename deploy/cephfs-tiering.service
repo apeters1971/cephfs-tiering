@@ -9,6 +9,10 @@ ExecStart=/usr/bin/cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
 StateDirectory=cephfs-tiering
 Restart=on-failure
 RestartSec=2
+# A system service has no HOME. xrdcp would look for /.xrd/sss.keytab, miss
+# the root keytab, and fall through from sss to unix.
+Environment=HOME=/root
+Environment=XrdSecSSSKT=/root/.xrd/sss.keytab
 # Root is required for fanotify or eBPF, the immutable flag, and CephFS layout xattrs.
 # CAP_SYS_ADMIN, CAP_BPF, CAP_PERFMON, CAP_LINUX_IMMUTABLE, CAP_FOWNER, and CAP_DAC_OVERRIDE
 # cover the same operations when the unit is locked down later.

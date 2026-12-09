@@ -1,7 +1,7 @@
 # Go 1.27 or newer must be on PATH. Enterprise Linux does not ship it.
 # The eBPF object is GPL-2.0-only: the kernel requires that license for the
 # helpers this probe calls. Userspace is shipped in the same package.
-%{!?pkgversion:%global pkgversion 0.1.7}
+%{!?pkgversion:%global pkgversion 0.1.8}
 %{!?pkgrelease:%global pkgrelease 1}
 %{!?_build_path:%global _build_path /usr/bin:/bin}
 # Go 1.25+ emits DWARF 5. debugedit on Rocky Linux 9 cannot read it, so the
@@ -70,6 +70,9 @@ install -D -m 0644 config.example.yaml %{buildroot}%{_sysconfdir}/cephfs-tiering
 %config(noreplace) %{_sysconfdir}/cephfs-tiering/config.yaml
 
 %changelog
+* Wed Dec 09 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.8-1
+- Point the service at /root/.xrd/sss.keytab so xrdcp authenticates with SSS.
+
 * Wed Dec 09 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.7-1
 - Check the NATS certificate against the advertised hostname when migrate dials 127.0.0.1.
 
