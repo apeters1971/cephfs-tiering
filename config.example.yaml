@@ -126,6 +126,8 @@ backup:
   archive_dir: /var/lib/cephfs-tiering/backup
   zip_prefix: root://xrootd.example:1094//tape/hpack
   min_size: 1048576
+  # Optional. Passed to hpack and hmerge as --authz. Not written into archive.json.
+  token: ""
 
 # HTTPS page on this gateway. Omit enabled to start it.
 # Change the password before exposing the port.

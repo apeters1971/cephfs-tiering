@@ -1654,6 +1654,7 @@ function renderConfig(c) {
               ["Binaries", `<span class="mono">${esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")}</span>`],
               ["Local images", `<span class="mono">${esc(c.backup.archive_dir || "—")}</span>`],
               ["ZIP prefix", `<span class="mono">${esc(c.backup.zip_prefix || "—")}</span>`],
+              ["Storage token", c.backup.token_set ? `<span class="pill on">configured</span>` : `<span style="color:var(--muted)">not set</span>`],
               ["Inline below", `<span class="mono">${bytes(c.backup.min_size)}</span>`]
             ])}
           </div>

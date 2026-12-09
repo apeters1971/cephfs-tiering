@@ -162,6 +162,8 @@ type Request struct {
 	MinSize  int64
 	Ratio    float64
 	Now      time.Time
+	// Token is passed as --authz to hpack and hmerge. Empty omits the flag.
+	Token string
 }
 
 // Runner starts hpack or hmerge. Argv[0] is the binary.
@@ -268,14 +270,25 @@ func hpack(req Request, name, ref string) []string {
 	if ref != "" {
 		argv = append(argv, "--ref", req.Prefix, ref)
 	}
-	return argv
+	return appendAuthz(argv, req.Token)
 }
 
 func hmerge(req Request, base, incr, out string) []string {
-	return []string{
+	argv := []string{
 		req.MergeBin, req.Prefix, base, req.Prefix, incr, req.Prefix, out,
 		"-f", "--zip-prefix=" + req.Zip,
 	}
+	return appendAuthz(argv, req.Token)
+}
+
+// appendAuthz adds hpack's --authz flag. The token stays one argument, so it
+// is not split by the shell, and an empty token leaves the command unchanged.
+func appendAuthz(argv []string, token string) []string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return argv
+	}
+	return append(argv, "--authz="+token)
 }
 
 // Uncompressed reads sizes.uncompressed_bytes from an HPACK archive.json.

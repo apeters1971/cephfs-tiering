@@ -98,7 +98,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		Bin: a.cfg.Backup.Bin, MergeBin: a.cfg.Backup.MergeBin,
 		Source: tree, Prefix: filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel)),
 		Zip: backup.TreeZip(a.cfg.Backup.ZipPrefix, rel), MinSize: a.cfg.Backup.MinSize,
-		Ratio: a.cfg.Backup.FullRatio, Now: time.Now(),
+		Ratio: a.cfg.Backup.FullRatio, Now: time.Now(), Token: a.cfg.Backup.Token,
 	}
 	interval := a.cfg.Backup.Interval.D()
 	if interval <= 0 {

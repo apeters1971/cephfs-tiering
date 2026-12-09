@@ -32,6 +32,10 @@ type BackupConfig struct {
 	ArchiveDir string   `yaml:"archive_dir"`
 	ZipPrefix  string   `yaml:"zip_prefix"`
 	MinSize    int64    `yaml:"min_size"`
+	// Token is an optional cold-storage bearer. When set, hpack and hmerge
+	// are given --authz=<token>, which they append to each ZIP URL. It is
+	// not written into archive.json.
+	Token string `yaml:"token"`
 }
 
 // DashboardConfig is the HTTPS page on this gateway. Enabled is on when the

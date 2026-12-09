@@ -244,6 +244,8 @@ archive:
 dashboard:
   user: admin
   password: dash-secret-value
+backup:
+  token: s3cret-backup-token
 nats:
   user: ceph
   password: nats-secret-value
@@ -259,12 +261,12 @@ nats:
 		t.Fatal(err)
 	}
 	body := string(raw)
-	for _, secret := range []string{"s3cret-tape-token", "dash-secret-value", "nats-secret-value", "password"} {
+	for _, secret := range []string{"s3cret-tape-token", "s3cret-backup-token", "dash-secret-value", "nats-secret-value", "password"} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("config view contains %q", secret)
 		}
 	}
-	if !view.Archive.TokenSet {
+	if !view.Archive.TokenSet || !view.Backup.TokenSet {
 		t.Fatal("token flag")
 	}
 	if len(view.Filesystems) != 2 {

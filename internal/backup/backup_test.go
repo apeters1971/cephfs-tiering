@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +86,7 @@ func TestExecuteFullThenIncrementalThenMerge(t *testing.T) {
 		Source: "/mnt/cern/home/a/alice", Prefix: dir,
 		Zip:     "root://eos:1094//tape/hpack/cern/home/a/alice",
 		MinSize: 1 << 20, Ratio: 0.5, Now: now,
+		Token: "s3cret-backup-token",
 	}
 	run := &script{bytes: map[string]int64{}}
 	st, drop, err := Execute(context.Background(), run, State{}, req)
@@ -133,6 +135,11 @@ func TestExecuteFullThenIncrementalThenMerge(t *testing.T) {
 	if run.argv[len(run.argv)-1][0] != "hmerge" || !contains(run.argv[len(run.argv)-1], "--zip-prefix="+req.Zip) {
 		t.Fatalf("merge argv %v", run.argv[len(run.argv)-1])
 	}
+	for _, argv := range run.argv {
+		if !contains(argv, "--authz=s3cret-backup-token") {
+			t.Fatalf("missing storage token: %v", argv)
+		}
+	}
 }
 
 func TestMarkNoBackupWritesTheTopLevelMarker(t *testing.T) {
@@ -146,6 +153,25 @@ func TestMarkNoBackupWritesTheTopLevelMarker(t *testing.T) {
 	}
 	if err := MarkNoBackup(root); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEmptyTokenIsOmitted(t *testing.T) {
+	dir := t.TempDir()
+	req := Request{
+		Bin: "hpack", MergeBin: "hmerge",
+		Source: "/mnt/a", Prefix: dir, Zip: "root://eos//tape",
+		Now:   time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+		Token: "   ",
+	}
+	run := &script{bytes: map[string]int64{}}
+	if _, _, err := Execute(context.Background(), run, State{}, req); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range run.argv[0] {
+		if strings.HasPrefix(arg, "--authz") {
+			t.Fatalf("blank token was passed: %v", run.argv[0])
+		}
 	}
 }
 

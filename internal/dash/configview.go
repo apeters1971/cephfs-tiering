@@ -94,6 +94,7 @@ type BackupView struct {
 	ArchiveDir string  `json:"archive_dir,omitempty"`
 	ZipPrefix  string  `json:"zip_prefix,omitempty"`
 	MinSize    int64   `json:"min_size"`
+	TokenSet   bool    `json:"token_set"`
 }
 
 // RateView is a byte and file cap. Zero means unlimited.
@@ -186,6 +187,7 @@ func Describe(cfg config.Config) ConfigView {
 			ArchiveDir: cfg.Backup.ArchiveDir,
 			ZipPrefix:  cfg.Backup.ZipPrefix,
 			MinSize:    cfg.Backup.MinSize,
+			TokenSet:   strings.TrimSpace(cfg.Backup.Token) != "",
 		},
 		Gateway: RateView{
 			MaxTasks:       cfg.Gateway.MaxTasks,
