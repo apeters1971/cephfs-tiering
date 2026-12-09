@@ -703,10 +703,35 @@ func (a *Agent) sweep(ctx context.Context) {
 				continue
 			}
 			_, _ = a.store.CAS(ctx, kv.Key, buf, kv.Rev)
+		case record.StateArchived:
+			a.rememberArchiveSize(ctx, kv.Key, kv.Rev, rec)
 		case record.StateHot, record.StatePromote, record.StateArchive, record.StateRecall:
 			a.enqueue(kv.Key)
 		}
 	}
+}
+
+// rememberArchiveSize writes the copied length back onto a record that was
+// stored as 0 after the inode was truncated. The length lives in the seal
+// xattr. Once the record carries it, later sweeps leave it alone.
+func (a *Agent) rememberArchiveSize(ctx context.Context, key string, rev uint64, rec record.File) {
+	if rec.Size > 0 {
+		return
+	}
+	placed, err := a.place(rec.Path)
+	if err != nil {
+		return
+	}
+	n, ok := archive.CopiedSize(a.fs, placed)
+	if !ok || n <= 0 {
+		return
+	}
+	rec.Size = n
+	buf, err := rec.Marshal()
+	if err != nil {
+		return
+	}
+	_, _ = a.store.CAS(ctx, key, buf, rev)
 }
 
 func (a *Agent) diskFull(ctx context.Context, vol string) bool {

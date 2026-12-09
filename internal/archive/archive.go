@@ -640,6 +640,19 @@ func (r Request) num64(name string) (int64, error) {
 	return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 }
 
+// CopiedSize is the length saved before an archived inode is truncated.
+func CopiedSize(fs fsys.Ops, path string) (int64, bool) {
+	v, err := fs.Xattr(path, XattrSize)
+	if err != nil {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 func (r Request) num(name string) (int, error) {
 	v, err := r.FS.Xattr(r.Rec.Path, name)
 	if err != nil {
@@ -744,6 +757,15 @@ func (r Request) finish(ctx context.Context) error {
 		return err
 	}
 	cur.Size = info.Size
+	if r.Rec.ToArchive() {
+		// The inode is now an empty seal. The dashboard counts the bytes
+		// that were copied, which were saved before the truncate.
+		if n, ok := CopiedSize(r.FS, r.Rec.Path); ok {
+			cur.Size = n
+		} else if r.Rec.Size > 0 {
+			cur.Size = r.Rec.Size
+		}
+	}
 	cur.Owner = ""
 	cur.Fence = ""
 	cur.LeaseUntil = 0

@@ -218,8 +218,8 @@ func TestSealAndRecall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != record.StateArchived {
-		t.Fatalf("state %s", got.State)
+	if got.State != record.StateArchived || got.Size != 13 {
+		t.Fatalf("state %s size %d", got.State, got.Size)
 	}
 
 	if err := fs.SetXattr(path, XattrRecall, "performance"); err != nil {
