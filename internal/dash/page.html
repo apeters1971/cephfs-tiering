@@ -1244,8 +1244,8 @@ function renderTopology() {
       <text x="${x + 58}" y="${fsY + 84}" fill="${fs.warm_disabled ? "var(--amber)" : "var(--ink)"}" font-size="11" font-weight="${fs.warm_disabled ? "650" : "400"}" font-family="var(--mono)">${esc(fs.warm_disabled ? "disabled" : trunc(fs.warm_pool, maxPoolChars))}</text>
 
       <!-- Footer stats -->
-      <text x="${x + 12}" y="${fsY + 109}" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${fmt.format(vs.executed || 0)} done · ${fmt.format(vs.queued || 0)} q</text>
-      <text x="${x + fsW - 12}" y="${fsY + 109}" text-anchor="end" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">${vs.bytes ? bytes(vs.bytes) : "—"}</text>
+      <text x="${x + 12}" y="${fsY + 109}" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">M ${esc(bytes(vs.migrate_bytes || 0))}</text>
+      <text x="${x + fsW - 12}" y="${fsY + 109}" text-anchor="end" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">R ${esc(bytes(vs.recall_bytes || 0))}</text>
     </g>`;
   });
 
@@ -1296,7 +1296,8 @@ function renderTopology() {
         `<div class="tt-row"><span>Warm pool (HDD)</span><strong>${fs.warm_disabled ? "disabled" : esc(fs.warm_pool)}</strong></div>` +
         `<div class="tt-row"><span>Queued / Running</span><strong>${fmt.format(vs.queued || 0)} / ${fmt.format(vs.running || 0)}</strong></div>` +
         `<div class="tt-row"><span>Completed / Failed</span><strong>${fmt.format(vs.executed || 0)} / ${fmt.format(vs.failed || 0)}</strong></div>` +
-        `<div class="tt-row"><span>Stored in target tier</span><strong>${bytes(vs.bytes || 0)}</strong></div>`);
+        `<div class="tt-row"><span>Migrations</span><strong>${fmt.format(vs.migrate || 0)} · ${bytes(vs.migrate_bytes || 0)}</strong></div>` +
+        `<div class="tt-row"><span>Recalls</span><strong>${fmt.format(vs.recall || 0)} · ${bytes(vs.recall_bytes || 0)}</strong></div>`);
     } else if (kind === "bus") {
       bindTip(el, () => `<div class="tt-title">NATS JetStream Cluster</div>` +
         `<div class="tt-row"><span>Gateways live</span><strong>${liveGws} / ${gws.length}</strong></div>` +
@@ -1464,7 +1465,7 @@ async function tick() {
       ? `active across ${busyGws} gateway${busyGws === 1 ? "" : "s"}`
       : "claimed or copying";
     document.getElementById("executed").textContent = fmt.format(s.tiering.executed);
-    document.getElementById("executed-b").textContent = bytes(s.tiering.bytes_executed) + " stored in target tier";
+    document.getElementById("executed-b").textContent = bytes(s.tiering.migrate_bytes) + " migrated · " + bytes(s.tiering.recall_bytes) + " recalled";
     document.getElementById("failed").textContent = fmt.format(s.tiering.failed);
     document.getElementById("skipped").textContent = fmt.format(s.tiering.skipped) + " skipped";
     document.getElementById("kpi-fail").className = "kpi" + (s.tiering.failed > 0 ? " red" : "");
@@ -1477,7 +1478,7 @@ async function tick() {
     document.getElementById("st-warm").innerHTML = `${fmt.format(bs.cold || 0)}<span class="b-sub">done · ${fmt.format(bs.hot || 0)} q</span>`;
     document.getElementById("st-hot").innerHTML = `${fmt.format(bs.promoted || 0)}<span class="b-sub">done · ${fmt.format(bs.promote || 0)} q</span>`;
     document.getElementById("st-tape").innerHTML = `${fmt.format(bs.archived || 0)}<span class="b-sub">done · ${fmt.format(bs.archive || 0)} q</span>`;
-    document.getElementById("st-recall").innerHTML = `${fmt.format(bs.recall || 0)}<span class="b-sub">queued</span>`;
+    document.getElementById("st-recall").innerHTML = `${fmt.format(s.tiering.recall || 0)}<span class="b-sub">${bytes(s.tiering.recall_bytes || 0)} · ${fmt.format(bs.recall || 0)} q</span>`;
 
     renderTopology();
     renderTierChart(s.timeline || []);

@@ -83,6 +83,7 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	putFile(t, st, record.File{Path: "/a", Dev: 1, Inode: 1, Size: 10, State: record.StateHot})
 	putFile(t, st, record.File{Path: "/b", Dev: 1, Inode: 2, Size: 20, State: record.StateMigrating, Owner: "gw-1"})
 	putFile(t, st, record.File{Path: "/c", Dev: 1, Inode: 3, Size: 30, State: record.StateCold})
+	putFile(t, st, record.File{Path: "/e", Dev: 1, Inode: 5, Vol: 1, Size: 100, State: record.StatePromoted, Recalled: true})
 	putFile(t, st, record.File{Path: "/d", Dev: 1, Inode: 4, Size: 40, State: record.StateError, LastError: "pool full"})
 	raw, _ := json.Marshal(backup.State{
 		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000,
@@ -99,17 +100,23 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Tiering.Queued != 1 || view.Tiering.Running != 1 || view.Tiering.Executed != 1 || view.Tiering.Failed != 1 {
+	if view.Tiering.Queued != 1 || view.Tiering.Running != 1 || view.Tiering.Executed != 2 || view.Tiering.Failed != 1 {
 		t.Fatalf("tier %+v", view.Tiering)
 	}
-	if view.Tiering.BytesWait != 30 || view.Tiering.BytesDone != 30 {
+	if view.Tiering.BytesWait != 30 || view.Tiering.BytesDone != 130 {
 		t.Fatalf("bytes %+v", view.Tiering)
+	}
+	if view.Tiering.Migrate != 3 || view.Tiering.MigrateBytes != 60 || view.Tiering.Recall != 1 || view.Tiering.RecallBytes != 100 {
+		t.Fatalf("split %+v", view.Tiering)
 	}
 	if view.Tiering.ByState["cold"] != 1 || view.Tiering.ByState["hot"] != 1 {
 		t.Fatalf("by_state %+v", view.Tiering.ByState)
 	}
-	if v0 := view.Tiering.ByVol[0]; v0.Queued != 1 || v0.Running != 1 || v0.Executed != 1 || v0.Failed != 1 || v0.Bytes != 30 {
+	if v0 := view.Tiering.ByVol[0]; v0.Queued != 1 || v0.Running != 1 || v0.Executed != 1 || v0.Failed != 1 || v0.Bytes != 30 || v0.Migrate != 3 || v0.MigrateBytes != 60 || v0.Recall != 0 {
 		t.Fatalf("by_vol %+v", v0)
+	}
+	if v1 := view.Tiering.ByVol[1]; v1.Recall != 1 || v1.RecallBytes != 100 || v1.Migrate != 0 {
+		t.Fatalf("recall vol %+v", v1)
 	}
 	if len(view.Tiering.Active) != 1 || view.Tiering.Active[0].Path != "/b" || view.Tiering.Active[0].Owner != "gw-1" {
 		t.Fatalf("tier active %+v", view.Tiering.Active)

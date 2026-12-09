@@ -249,7 +249,7 @@ func TestSealAndRecall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Size != int64(len("payload-bytes")) || info.Uid != 10 || info.Gid != 20 || info.Mode.Perm() != 0o640 {
+	if info.Size != int64(len("payload-bytes")) || info.Uid != 10 || info.Gid != 20 || info.Mode.Perm() != 0o640 || info.Inode == 9 {
 		t.Fatalf("restored %+v", info)
 	}
 	if !info.ModTime.Equal(mtime) {

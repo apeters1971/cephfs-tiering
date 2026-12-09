@@ -268,6 +268,7 @@ func (a *Agent) queue(ctx context.Context, vol int, c probe.Candidate) {
 	cur.Seen = now
 	cur.State = record.StateHot
 	cur.Tier = "hot"
+	cur.Recalled = false
 	cur.LastError = ""
 	buf, err = cur.Marshal()
 	if err != nil {
@@ -375,6 +376,7 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 			return
 		}
 		vol := rec.Vol
+		temp, _ := a.cfg.Scratch(root)
 		err := archive.Request{
 			FS: a.fs, Store: a.store, Key: key, Rec: rec,
 			Mount: root, Name: a.tapeName(root, rec.Path),
@@ -382,7 +384,8 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 			Token: a.cfg.Archive.Token,
 			UID:   a.cfg.Archive.UID, GID: a.cfg.Archive.GID,
 			HotPool: hot, ColdPool: warm,
-			Client: a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
+			TempDir: temp,
+			Client:  a.tape, Lease: a.cfg.LockTTL.D(), NodeID: a.id,
 			Busy: func(ctx context.Context, dev, ino uint64) bool {
 				return a.fileBusy(ctx, vol, dev, ino)
 			},
@@ -1021,6 +1024,7 @@ func (a *Agent) queueTape(ctx context.Context, vol int, c probe.Candidate, to, r
 	cur.Seen = now
 	cur.Target = rec.Target
 	cur.RecallTo = rec.RecallTo
+	cur.Recalled = false
 	cur.Force = true
 	cur.State = rec.State
 	cur.Tier = rec.Tier
@@ -1098,6 +1102,7 @@ func (a *Agent) queueDirected(ctx context.Context, vol int, c probe.Candidate, t
 	cur.Size = rec.Size
 	cur.Seen = now
 	cur.Target = rec.Target
+	cur.Recalled = false
 	cur.Force = rec.Force
 	cur.State = rec.State
 	cur.Tier = rec.Tier

@@ -275,6 +275,10 @@ type Request struct {
 	GID      int
 	HotPool  string
 	ColdPool string
+	// TempDir is where a recall builds the replacement file. The sealed stub
+	// keeps its pool, so the bytes are written to a new file and renamed
+	// over it. Empty uses <Mount>/.tiering/tmp.
+	TempDir string
 	// Token is appended to the tape URL on each transfer. Empty skips it.
 	Token  string
 	Client Client
@@ -452,7 +456,7 @@ func underEndpoint(endpoint, remote string) bool {
 // unseal gives a file that was locked down but not truncated back to its
 // owner.
 func (r Request) unseal() error {
-	if err := r.restoreIdentity(); err != nil {
+	if err := r.restoreIdentity(r.Rec.Path); err != nil {
 		return fmt.Errorf("unseal: %w", err)
 	}
 	r.clearSeal()
@@ -544,6 +548,14 @@ func (r Request) restore(ctx context.Context) error {
 		return fmt.Errorf("%w: warm pool is disabled", migrate.ErrSkip)
 	}
 	path := r.Rec.Path
+	unlock, err := r.FS.Lock(path)
+	if err != nil {
+		if errors.Is(err, fsys.ErrBusy) {
+			return migrate.ErrBusy
+		}
+		return err
+	}
+	defer func() { _ = unlock() }()
 	if !OnTape(r.FS, path) {
 		return fmt.Errorf("%s is not archived", path)
 	}
@@ -553,6 +565,9 @@ func (r Request) restore(ctx context.Context) error {
 	}
 	if !r.lockedDown(info) {
 		return fmt.Errorf("%w: %s carries the archive marker but was not sealed by this service", migrate.ErrSkip, path)
+	}
+	if r.busy(ctx, info) {
+		return migrate.ErrOpen
 	}
 	remote, err := r.FS.Xattr(path, XattrRemote)
 	if err != nil || !underEndpoint(r.Endpoint, remote) {
@@ -567,32 +582,55 @@ func (r Request) restore(ctx context.Context) error {
 		}
 		pool = r.HotPool
 	}
-	w, err := r.FS.OpenWrite(path)
-	if err != nil {
-		return err
+	// Ceph returns ENOTEMPTY ("directory not empty") when the pool of an
+	// existing file is changed. The stub stays where it is. A new empty
+	// file takes the target pool, then replaces the stub.
+	dir := r.TempDir
+	if dir == "" {
+		dir = filepath.Join(r.Mount, ".tiering", "tmp")
 	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	if pool != "" {
-		if err := r.FS.SetLayoutPool(path, pool); err != nil {
+	hold := filepath.Join(r.Mount, ".tiering", "hold")
+	if r.Mount != "" {
+		if err := r.FS.EnsureCold(dir, hold, ""); err != nil {
 			return err
 		}
 	}
-	if err := r.download(ctx, remote, path); err != nil {
+	name := r.Rec.Fence
+	if name == "" {
+		name = strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	tmp := filepath.Join(dir, "recall-"+name)
+	_ = r.FS.Remove(tmp)
+	f, err := r.FS.Create(tmp)
+	if err != nil {
 		return err
 	}
-	if err := r.restoreIdentity(); err != nil {
+	if err := f.Close(); err != nil {
+		_ = r.FS.Remove(tmp)
 		return err
 	}
-	r.clearSeal()
-	_ = r.FS.RemoveXattr(path, XattrRecall)
-	_ = r.FS.RemoveXattr(path, XattrArchive)
-	return nil
+	if pool != "" {
+		if err := r.FS.SetLayoutPool(tmp, pool); err != nil {
+			_ = r.FS.Remove(tmp)
+			return err
+		}
+	}
+	if err := r.download(ctx, remote, tmp); err != nil {
+		_ = r.FS.Remove(tmp)
+		return err
+	}
+	if err := r.restoreIdentity(tmp); err != nil {
+		_ = r.FS.Remove(tmp)
+		return err
+	}
+	if err := r.FS.Rename(tmp, path); err != nil {
+		_ = r.FS.Remove(tmp)
+		return err
+	}
+	return r.FS.SyncDir(filepath.Dir(path))
 }
 
-func (r Request) restoreIdentity() error {
-	path := r.Rec.Path
+func (r Request) restoreIdentity(dst string) error {
 	uid, err := r.num(XattrUID)
 	if err != nil {
 		return fmt.Errorf("saved uid: %w", err)
@@ -601,7 +639,7 @@ func (r Request) restoreIdentity() error {
 	if err != nil {
 		return fmt.Errorf("saved gid: %w", err)
 	}
-	modeText, err := r.FS.Xattr(path, XattrMode)
+	modeText, err := r.FS.Xattr(r.Rec.Path, XattrMode)
 	if err != nil {
 		return fmt.Errorf("saved mode: %w", err)
 	}
@@ -609,19 +647,19 @@ func (r Request) restoreIdentity() error {
 	if err != nil {
 		return fmt.Errorf("saved mode: %w", err)
 	}
-	if aclText, err := r.FS.Xattr(path, XattrACL); err == nil && aclText != "" {
+	if aclText, err := r.FS.Xattr(r.Rec.Path, XattrACL); err == nil && aclText != "" {
 		raw, err := base64.StdEncoding.DecodeString(aclText)
 		if err != nil {
 			return fmt.Errorf("saved acl: %w", err)
 		}
-		if err := r.FS.SetXattrBytes(path, posixACL, raw); err != nil {
+		if err := r.FS.SetXattrBytes(dst, posixACL, raw); err != nil {
 			return err
 		}
 	}
-	if err := r.FS.Chown(path, uid, gid); err != nil {
+	if err := r.FS.Chown(dst, uid, gid); err != nil {
 		return err
 	}
-	if err := r.FS.Chmod(path, goMode(mode)); err != nil {
+	if err := r.FS.Chmod(dst, goMode(mode)); err != nil {
 		return err
 	}
 	mtime, merr := r.num64(XattrMTime)
@@ -629,7 +667,7 @@ func (r Request) restoreIdentity() error {
 	if merr != nil || aerr != nil {
 		return nil
 	}
-	return r.FS.Chtimes(path, time.Unix(0, atime), time.Unix(0, mtime))
+	return r.FS.Chtimes(dst, time.Unix(0, atime), time.Unix(0, mtime))
 }
 
 func (r Request) num64(name string) (int64, error) {
@@ -766,6 +804,7 @@ func (r Request) finish(ctx context.Context) error {
 			cur.Size = r.Rec.Size
 		}
 	}
+	cur.Recalled = r.Rec.ToRecall()
 	cur.Owner = ""
 	cur.Fence = ""
 	cur.LeaseUntil = 0

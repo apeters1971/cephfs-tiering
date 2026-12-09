@@ -57,7 +57,10 @@ type File struct {
 	Tier   string `json:"tier,omitempty"`
 	Target string `json:"target,omitempty"`
 	// RecallTo is "performance" or "capacity" while Target is recall.
-	RecallTo    string `json:"recall_to,omitempty"`
+	RecallTo string `json:"recall_to,omitempty"`
+	// Recalled stays set after a tape recall completes, so the dashboard
+	// can count that file apart from a pool migration.
+	Recalled    bool   `json:"recalled,omitempty"`
 	Force       bool   `json:"force,omitempty"`
 	Owner       string `json:"owner,omitempty"`
 	Fence       string `json:"fence,omitempty"`

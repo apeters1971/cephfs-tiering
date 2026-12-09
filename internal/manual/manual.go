@@ -73,6 +73,7 @@ func Queue(ctx context.Context, st store.Store, path string, vol int, info fsys.
 	cur.MTime = rec.MTime
 	cur.Target = to
 	cur.RecallTo = recallTo
+	cur.Recalled = false
 	cur.Force = true
 	cur.Seen = rec.Seen
 	cur.Owner = ""

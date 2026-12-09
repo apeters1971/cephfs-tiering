@@ -38,27 +38,36 @@ type FileItem struct {
 }
 
 // VolStats is the tiering population for one CephFS mount index.
+// Migration and recall are counted apart, including files still queued.
 type VolStats struct {
-	Queued   int   `json:"queued"`
-	Running  int   `json:"running"`
-	Executed int   `json:"executed"`
-	Failed   int   `json:"failed"`
-	Bytes    int64 `json:"bytes"`
+	Queued       int   `json:"queued"`
+	Running      int   `json:"running"`
+	Executed     int   `json:"executed"`
+	Failed       int   `json:"failed"`
+	Bytes        int64 `json:"bytes"`
+	Migrate      int   `json:"migrate"`
+	MigrateBytes int64 `json:"migrate_bytes"`
+	Recall       int   `json:"recall"`
+	RecallBytes  int64 `json:"recall_bytes"`
 }
 
 // Tiering is the current population of file records in the shared store.
 type Tiering struct {
-	Queued    int              `json:"queued"`
-	Running   int              `json:"running"`
-	Executed  int              `json:"executed"`
-	Failed    int              `json:"failed"`
-	Skipped   int              `json:"skipped"`
-	BytesWait int64            `json:"bytes_queued"`
-	BytesDone int64            `json:"bytes_executed"`
-	ByState   map[string]int   `json:"by_state,omitempty"`
-	ByVol     map[int]VolStats `json:"by_vol,omitempty"`
-	Active    []FileItem       `json:"active,omitempty"`
-	Errors    []FileItem       `json:"errors,omitempty"`
+	Queued       int              `json:"queued"`
+	Running      int              `json:"running"`
+	Executed     int              `json:"executed"`
+	Failed       int              `json:"failed"`
+	Skipped      int              `json:"skipped"`
+	BytesWait    int64            `json:"bytes_queued"`
+	BytesDone    int64            `json:"bytes_executed"`
+	Migrate      int              `json:"migrate"`
+	MigrateBytes int64            `json:"migrate_bytes"`
+	Recall       int              `json:"recall"`
+	RecallBytes  int64            `json:"recall_bytes"`
+	ByState      map[string]int   `json:"by_state,omitempty"`
+	ByVol        map[int]VolStats `json:"by_vol,omitempty"`
+	Active       []FileItem       `json:"active,omitempty"`
+	Errors       []FileItem       `json:"errors,omitempty"`
 }
 
 // RunningBackup is one tree whose lease says a backup is in progress.
@@ -152,6 +161,7 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		}
 		view.Tiering.ByState[string(rec.State)]++
 		vs := view.Tiering.ByVol[rec.Vol]
+		recall := rec.State == record.StateRecall || rec.ToRecall() || rec.Recalled
 		switch rec.State {
 		case record.StateHot, record.StatePromote, record.StateArchive, record.StateRecall:
 			view.Tiering.Queued++
@@ -173,6 +183,19 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 			failed = append(failed, fileItem(rec))
 		case record.StateSkipped:
 			view.Tiering.Skipped++
+		}
+		if rec.State != record.StateError && rec.State != record.StateSkipped && rec.State != "" {
+			if recall {
+				view.Tiering.Recall++
+				view.Tiering.RecallBytes += rec.Size
+				vs.Recall++
+				vs.RecallBytes += rec.Size
+			} else {
+				view.Tiering.Migrate++
+				view.Tiering.MigrateBytes += rec.Size
+				vs.Migrate++
+				vs.MigrateBytes += rec.Size
+			}
 		}
 		view.Tiering.ByVol[rec.Vol] = vs
 	}
