@@ -51,6 +51,22 @@ type VolStats struct {
 	RecallBytes  int64 `json:"recall_bytes"`
 }
 
+// QueueHop is files waiting to move from one tier to another.
+type QueueHop struct {
+	Files int   `json:"files"`
+	Bytes int64 `json:"bytes"`
+}
+
+// Queue splits the waiting files by the tier they leave and the tier they join.
+// A recall with no destination is counted with tape to warm.
+type Queue struct {
+	HotToWarm  QueueHop `json:"hot_to_warm"`
+	WarmToHot  QueueHop `json:"warm_to_hot"`
+	DiskToTape QueueHop `json:"disk_to_tape"`
+	TapeToHot  QueueHop `json:"tape_to_hot"`
+	TapeToWarm QueueHop `json:"tape_to_warm"`
+}
+
 // Tiering is the current population of file records in the shared store.
 type Tiering struct {
 	Queued       int              `json:"queued"`
@@ -64,6 +80,7 @@ type Tiering struct {
 	MigrateBytes int64            `json:"migrate_bytes"`
 	Recall       int              `json:"recall"`
 	RecallBytes  int64            `json:"recall_bytes"`
+	Queue        Queue            `json:"queue"`
 	ByState      map[string]int   `json:"by_state,omitempty"`
 	ByVol        map[int]VolStats `json:"by_vol,omitempty"`
 	Active       []FileItem       `json:"active,omitempty"`
@@ -167,6 +184,7 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 			view.Tiering.Queued++
 			view.Tiering.BytesWait += rec.Size
 			vs.Queued++
+			addQueue(&view.Tiering.Queue, rec)
 		case record.StateClaimed, record.StateMigrating:
 			view.Tiering.Running++
 			view.Tiering.BytesWait += rec.Size
@@ -244,6 +262,24 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		view.Backup.Active = view.Backup.Active[:12]
 	}
 	return view, nil
+}
+
+func addQueue(q *Queue, rec record.File) {
+	hop := &q.HotToWarm
+	switch rec.State {
+	case record.StatePromote:
+		hop = &q.WarmToHot
+	case record.StateArchive:
+		hop = &q.DiskToTape
+	case record.StateRecall:
+		if rec.RecallTo == "performance" {
+			hop = &q.TapeToHot
+		} else {
+			hop = &q.TapeToWarm
+		}
+	}
+	hop.Files++
+	hop.Bytes += rec.Size
 }
 
 func fileItem(rec record.File) FileItem {

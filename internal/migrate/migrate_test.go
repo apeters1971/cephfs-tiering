@@ -197,6 +197,61 @@ func TestDoSkipsSmallAndOpenFiles(t *testing.T) {
 	}
 }
 
+func TestDoLeavesAFileAlreadyOnThePool(t *testing.T) {
+	fs, st, rec, d := setup(t)
+	if err := fs.SetXattr(srcPath, fsys.LayoutPoolXattr, "cold"); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := Do(context.Background(), d, rec, 1)
+	if !errors.Is(err, ErrInPlace) {
+		t.Fatalf("err %v", err)
+	}
+	if out.State != record.StateCold || out.Tier != "cold" || out.Inode != 7 || out.Fence != "" {
+		t.Fatalf("record %+v", out)
+	}
+	if fs.Renames != 0 {
+		t.Fatalf("renames %d", fs.Renames)
+	}
+	if readAll(t, fs, srcPath) != payload {
+		t.Fatal("bytes changed")
+	}
+	raw, _, err := st.Get(context.Background(), d.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != record.StateCold || stored.Fence != "" || stored.Owner != "" {
+		t.Fatalf("stored %+v", stored)
+	}
+
+	fs.Seed(srcPath, 1, 7, []byte(payload))
+	if err := fs.SetXattr(srcPath, fsys.LayoutPoolXattr, "hot"); err != nil {
+		t.Fatal(err)
+	}
+	rec.Target = record.TargetHot
+	rec.Fence = "abc"
+	rec.Owner = "gw1"
+	rec.State = record.StateClaimed
+	d.Pool = "hot"
+	buf, err := rec.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Put(context.Background(), d.Key, buf); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = Do(context.Background(), d, rec, 1)
+	if !errors.Is(err, ErrInPlace) || out.State != record.StatePromoted || out.Inode != 7 {
+		t.Fatalf("promote %+v err %v", out, err)
+	}
+	if fs.Renames != 0 {
+		t.Fatalf("renames %d", fs.Renames)
+	}
+}
+
 func TestDoPromotesOntoHotPool(t *testing.T) {
 	fs, st, rec, d := setup(t)
 	rec.Target = record.TargetHot

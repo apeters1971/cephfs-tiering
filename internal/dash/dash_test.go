@@ -169,6 +169,9 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if view.Tiering.ByState["cold"] != 1 || view.Tiering.ByState["hot"] != 1 {
 		t.Fatalf("by_state %+v", view.Tiering.ByState)
 	}
+	if view.Tiering.Queue.HotToWarm.Files != 1 || view.Tiering.Queue.HotToWarm.Bytes != 10 {
+		t.Fatalf("queue %+v", view.Tiering.Queue)
+	}
 	if v0 := view.Tiering.ByVol[0]; v0.Queued != 1 || v0.Running != 1 || v0.Executed != 1 || v0.Failed != 1 || v0.Bytes != 30 || v0.Migrate != 3 || v0.MigrateBytes != 60 || v0.Recall != 0 {
 		t.Fatalf("by_vol %+v", v0)
 	}
@@ -189,6 +192,32 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	}
 	if view.Gateways != 1 || len(view.GatewayList) != 1 || !view.GatewayList[0].Self || !view.GatewayList[0].Live {
 		t.Fatalf("gateways %d %+v", view.Gateways, view.GatewayList)
+	}
+}
+
+func TestSnapshotSplitsQueuedFilesByTier(t *testing.T) {
+	st := memstore.New()
+	ctx := context.Background()
+	putFile(t, st, record.File{Path: "/hot", Inode: 1, Size: 10, State: record.StateHot})
+	putFile(t, st, record.File{Path: "/warm", Inode: 2, Size: 20, State: record.StatePromote, Target: record.TargetHot})
+	putFile(t, st, record.File{Path: "/tape", Inode: 3, Size: 30, State: record.StateArchive, Target: record.TargetArchive})
+	putFile(t, st, record.File{Path: "/back-hot", Inode: 4, Size: 40, State: record.StateRecall, Target: record.TargetRecall, RecallTo: "performance"})
+	putFile(t, st, record.File{Path: "/back-warm", Inode: 5, Size: 50, State: record.StateRecall, Target: record.TargetRecall, RecallTo: "capacity"})
+	putFile(t, st, record.File{Path: "/running", Inode: 6, Size: 60, State: record.StateMigrating, Target: record.TargetHot})
+	view, err := Snapshot(ctx, "gw-1", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := view.Tiering.Queue
+	if q.HotToWarm.Files != 1 || q.HotToWarm.Bytes != 10 ||
+		q.WarmToHot.Files != 1 || q.WarmToHot.Bytes != 20 ||
+		q.DiskToTape.Files != 1 || q.DiskToTape.Bytes != 30 ||
+		q.TapeToHot.Files != 1 || q.TapeToHot.Bytes != 40 ||
+		q.TapeToWarm.Files != 1 || q.TapeToWarm.Bytes != 50 {
+		t.Fatalf("queue %+v", q)
+	}
+	if view.Tiering.Queued != 5 || view.Tiering.Running != 1 {
+		t.Fatalf("tier %+v", view.Tiering)
 	}
 }
 
@@ -276,7 +305,7 @@ func TestStartServesThePage(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	body, _ := io.ReadAll(res.Body)
-	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "Configuration") {
+	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") {
 		t.Fatalf("page %s", body)
 	}
 	if !strings.Contains(string(body), `id="version-tag"`) || !strings.Contains(string(body), version.String()) {

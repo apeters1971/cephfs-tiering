@@ -493,6 +493,23 @@
   .tooltip .tt-sub { font-size: 11px; opacity: 0.78; margin-bottom: 4px; }
   .tooltip .tt-row { display: flex; justify-content: space-between; gap: 14px; }
 
+  /* Queued hops between tiers */
+  .queue-hops {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .hop {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 14px;
+    box-shadow: var(--shadow);
+  }
+  .hop-name { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 7px; }
+  .hop-val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.03em; margin-top: 2px; }
+  .hop-sub { font-size: 11.5px; color: var(--muted); }
+
   /* State breakdown strip */
   .breakdown {
     display: grid;
@@ -578,9 +595,11 @@
 
   @media (max-width: 1020px) {
     .breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .queue-hops { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   }
   @media (max-width: 820px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .queue-hops { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid-2 { grid-template-columns: 1fr; }
     .topbar-inner { padding: 10px 16px; }
     main { padding: 16px 16px 40px; }
@@ -679,6 +698,34 @@
           <div class="kpi-label">Failed</div>
           <div class="kpi-val" id="failed">–</div>
           <div class="kpi-sub" id="skipped">0 skipped</div>
+        </div>
+      </div>
+
+      <div class="queue-hops" id="queue-hops">
+        <div class="hop">
+          <div class="hop-name"><span class="dot" style="background:var(--teal)"></span>hot → warm</div>
+          <div class="hop-val" id="q-hot-warm">–</div>
+          <div class="hop-sub" id="q-hot-warm-b">waiting</div>
+        </div>
+        <div class="hop">
+          <div class="hop-name"><span class="dot" style="background:var(--blue)"></span>warm → hot</div>
+          <div class="hop-val" id="q-warm-hot">–</div>
+          <div class="hop-sub" id="q-warm-hot-b">waiting</div>
+        </div>
+        <div class="hop">
+          <div class="hop-name"><span class="dot" style="background:var(--violet)"></span>disk → tape</div>
+          <div class="hop-val" id="q-disk-tape">–</div>
+          <div class="hop-sub" id="q-disk-tape-b">waiting</div>
+        </div>
+        <div class="hop">
+          <div class="hop-name"><span class="dot" style="background:var(--amber)"></span>tape → hot</div>
+          <div class="hop-val" id="q-tape-hot">–</div>
+          <div class="hop-sub" id="q-tape-hot-b">waiting</div>
+        </div>
+        <div class="hop">
+          <div class="hop-name"><span class="dot" style="background:var(--amber)"></span>tape → warm</div>
+          <div class="hop-val" id="q-tape-warm">–</div>
+          <div class="hop-sub" id="q-tape-warm-b">waiting</div>
         </div>
       </div>
 
@@ -1540,6 +1587,12 @@ function targetPill(t) {
   return `<span class="pill off">warm</span>`;
 }
 
+function paintHop(id, hop) {
+  const h = hop || {};
+  document.getElementById(id).textContent = fmt.format(h.files || 0);
+  document.getElementById(id + "-b").textContent = bytes(h.bytes || 0) + " waiting";
+}
+
 async function tick() {
   const errBox = document.getElementById("conn-err");
   try {
@@ -1565,6 +1618,12 @@ async function tick() {
 
     document.getElementById("queued").textContent = fmt.format(s.tiering.queued);
     document.getElementById("queued-b").textContent = bytes(s.tiering.bytes_queued) + " waiting";
+    const q = s.tiering.queue || {};
+    paintHop("q-hot-warm", q.hot_to_warm);
+    paintHop("q-warm-hot", q.warm_to_hot);
+    paintHop("q-disk-tape", q.disk_to_tape);
+    paintHop("q-tape-hot", q.tape_to_hot);
+    paintHop("q-tape-warm", q.tape_to_warm);
     document.getElementById("running").textContent = fmt.format(s.tiering.running);
     const busyGws = (s.gateway_list || []).filter(g => g.live && g.active > 0).length;
     document.getElementById("running-s").textContent = busyGws

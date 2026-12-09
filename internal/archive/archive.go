@@ -315,6 +315,11 @@ func (r Request) Do(ctx context.Context) error {
 	default:
 		err = errors.New("record is not an archive migration")
 	}
+	if errors.Is(err, migrate.ErrInPlace) {
+		if ferr := r.finish(ctx); ferr != nil {
+			return ferr
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -548,6 +553,9 @@ func (r Request) restore(ctx context.Context) error {
 		return fmt.Errorf("%w: warm pool is disabled", migrate.ErrSkip)
 	}
 	path := r.Rec.Path
+	if !OnTape(r.FS, path) && r.onDestPool(path) {
+		return migrate.ErrInPlace
+	}
 	unlock, err := r.FS.Lock(path)
 	if err != nil {
 		if errors.Is(err, fsys.ErrBusy) {
@@ -628,6 +636,23 @@ func (r Request) restore(ctx context.Context) error {
 		return err
 	}
 	return r.FS.SyncDir(filepath.Dir(path))
+}
+
+// onDestPool reports whether a restored file already sits on the pool a
+// recall would write. A sealed stub is not checked here.
+func (r Request) onDestPool(path string) bool {
+	want := r.ColdPool
+	if r.Rec.RecallTo == "performance" {
+		want = r.HotPool
+	}
+	if want == "" {
+		return false
+	}
+	raw, err := r.FS.Xattr(path, fsys.LayoutPoolXattr)
+	if err != nil {
+		return false
+	}
+	return strings.Trim(raw, "\x00 ") == want
 }
 
 func (r Request) restoreIdentity(dst string) error {

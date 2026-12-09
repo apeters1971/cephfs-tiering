@@ -390,6 +390,10 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 				return a.fileBusy(ctx, vol, dev, ino)
 			},
 		}.Do(ctx)
+		if errors.Is(err, migrate.ErrInPlace) {
+			a.log.Info("already on tier", "path", rec.Path, "target", rec.Target, "recall", rec.RecallTo)
+			return
+		}
 		if err != nil {
 			a.log.Warn("archive", "path", rec.Path, "err", err)
 			a.release(ctx, key, rec, err)
@@ -412,6 +416,10 @@ func (a *Agent) runClaimed(ctx context.Context, key string, rec record.File, _ u
 		return
 	}
 	out, _, err := migrate.Do(ctx, a.deps(key, rec), rec, 0)
+	if errors.Is(err, migrate.ErrInPlace) {
+		a.log.Info("already on tier", "path", rec.Path, "target", rec.Target)
+		return
+	}
 	if err != nil {
 		a.log.Warn("migrate", "path", rec.Path, "err", err)
 		a.release(ctx, key, rec, err)

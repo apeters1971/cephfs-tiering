@@ -381,6 +381,55 @@ func TestSealIgnoresForgedIdentity(t *testing.T) {
 	}
 }
 
+func TestRecallAlreadyOnPoolDoesNotDownload(t *testing.T) {
+	fs := fsys.NewMem()
+	const path = "/mnt/data/back.dat"
+	fs.Seed(path, 1, 9, []byte("payload-bytes"))
+	if err := fs.SetXattr(path, fsys.LayoutPoolXattr, "hot"); err != nil {
+		t.Fatal(err)
+	}
+	st := memstore.New()
+	rec := record.File{
+		Path: path, Dev: 1, Inode: 9, Size: int64(len("payload-bytes")),
+		State: record.StateClaimed, Target: record.TargetRecall, RecallTo: "performance",
+		Owner: "gw", Fence: "abc", LeaseUntil: time.Now().Add(time.Minute).UnixNano(),
+	}
+	buf, err := rec.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := record.FileKey(0, 9)
+	if _, err := st.Create(context.Background(), key, buf); err != nil {
+		t.Fatal(err)
+	}
+	tape := &memTape{}
+	err = Request{
+		FS: fs, Store: st, Key: key, Rec: rec,
+		HotPool: "hot", ColdPool: "cold", Client: tape, NodeID: "gw",
+	}.Do(context.Background())
+	if !errors.Is(err, migrate.ErrInPlace) {
+		t.Fatalf("err %v", err)
+	}
+	if len(tape.files) != 0 {
+		t.Fatal("downloaded a file that is already on the pool")
+	}
+	info, err := fs.Stat(path)
+	if err != nil || info.Inode != 9 {
+		t.Fatalf("inode %v %v", info.Inode, err)
+	}
+	raw, _, err := st.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StatePromoted || !got.Recalled || got.Fence != "" || got.Tier != "hot" {
+		t.Fatalf("stored %+v", got)
+	}
+}
+
 func TestStoredTapeURLMustStayOnTheEndpoint(t *testing.T) {
 	if !underEndpoint("root://eos:1094", "root://eos:1094//tape/a") {
 		t.Fatal("path below the endpoint")

@@ -48,6 +48,10 @@ var (
 	ErrLostFence = errors.New("lost migration lease")
 	ErrSkip      = errors.New("file is not a migration candidate")
 	ErrRollback  = errors.New("rollback failed")
+	// ErrInPlace means the file's layout pool is already the destination.
+	// The record has been stored as done. Callers must not release it and
+	// must not count the bytes as moved.
+	ErrInPlace = errors.New("already on target tier")
 )
 
 // Retryable reports errors that should return the file to the hot queue.
@@ -147,6 +151,13 @@ func Do(ctx context.Context, d Deps, rec record.File, _ uint64) (record.File, ui
 	}
 	if rec.Inode != 0 && info.Inode != rec.Inode {
 		return rec, 0, ErrSkip
+	}
+	if d.onPool(src, &rec) {
+		saved, rev, err := d.finishInPlace(ctx, rec, info)
+		if err != nil {
+			return rec, rev, err
+		}
+		return saved, rev, ErrInPlace
 	}
 	sameVol, err := d.FS.SameVolume(src, d.TempDir)
 	if err != nil {
@@ -596,6 +607,47 @@ func (d Deps) destPool(rec *record.File) string {
 		return d.Pool
 	}
 	return d.ColdPool
+}
+
+// onPool reports whether path already stores its bytes on the destination pool.
+func (d Deps) onPool(path string, rec *record.File) bool {
+	want := d.destPool(rec)
+	if want == "" {
+		return false
+	}
+	raw, err := d.FS.Xattr(path, fsys.LayoutPoolXattr)
+	if err != nil {
+		return false
+	}
+	return strings.Trim(raw, "\x00 ") == want
+}
+
+// finishInPlace records a completed move without copying. The inode stays.
+func (d Deps) finishInPlace(ctx context.Context, rec record.File, info fsys.Info) (record.File, uint64, error) {
+	own := rec.Fence
+	rec.State = rec.DoneState()
+	if rec.Promote() {
+		rec.Tier = "hot"
+	} else {
+		rec.Tier = "cold"
+	}
+	rec.Inode = info.Inode
+	rec.Size = info.Size
+	rec.MTime = info.ModTime.UnixNano()
+	rec.Owner = ""
+	rec.LeaseUntil = 0
+	rec.LastError = ""
+	saved, rev, err := d.saveAs(ctx, own, rec)
+	if err != nil {
+		return rec, rev, err
+	}
+	saved.Fence = ""
+	saved, rev, err = d.saveAs(ctx, own, saved)
+	if err != nil {
+		saved.Fence = own
+		return saved, rev, nil
+	}
+	return saved, rev, nil
 }
 
 func releaseQueued(rec record.File) record.File {
