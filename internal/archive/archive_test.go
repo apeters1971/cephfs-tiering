@@ -402,3 +402,14 @@ func TestXrdcpComparesChecksums(t *testing.T) {
 		t.Fatalf("args %q", got)
 	}
 }
+
+func TestXrdEnvKeepsSSSWhenTheServiceHasNoHome(t *testing.T) {
+	got := xrdEnv([]string{"PATH=/usr/bin", "HOME=", "XrdSecSSSKT="})
+	if envValue(got, "HOME") != "/root" || envValue(got, "XrdSecSSSKT") != "/root/.xrd/sss.keytab" || envValue(got, "XrdSecPROTOCOL") != "sss" {
+		t.Fatalf("env %v", got)
+	}
+	kept := xrdEnv([]string{"HOME=/root", "XrdSecSSSKT=/etc/xrootd/sss.keytab", "XrdSecPROTOCOL=sss,gsi"})
+	if envValue(kept, "XrdSecSSSKT") != "/etc/xrootd/sss.keytab" || envValue(kept, "XrdSecPROTOCOL") != "sss,gsi" {
+		t.Fatalf("override lost: %v", kept)
+	}
+}
