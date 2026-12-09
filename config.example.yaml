@@ -105,7 +105,7 @@ archive:
   uid: 4711
   gid: 4711
   max_tasks: 2
-  global_tasks: 4
+  global_tasks: 8
   bin: xrdcp
   # Compared on every transfer by xrdcp --cksum <type>:source; none disables.
   checksum: adler32

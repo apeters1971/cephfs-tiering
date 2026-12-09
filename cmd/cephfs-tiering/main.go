@@ -93,8 +93,8 @@ func run(args []string) {
 	if cfg.Dashboard.On() {
 		series = dash.NewSeries()
 		if err := series.Bind(ctx, cfg.NodeID, running.Store); err != nil {
-			log.Error("dashboard history", "err", err)
-			os.Exit(1)
+			// The chart starts empty. Tiering does not depend on this read.
+			log.Warn("dashboard history", "err", err)
 		}
 		if _, err := dash.Start(ctx, cfg, running.Store, log); err != nil {
 			log.Error("dashboard", "err", err)

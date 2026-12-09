@@ -19,6 +19,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if cfg.NodeID != "cern-nfs-stateless-01" || len(cfg.NATS.Peers) != 8 {
 		t.Fatalf("id %s peers %d", cfg.NodeID, len(cfg.NATS.Peers))
 	}
+	if cfg.Archive.GlobalTasks != 8 {
+		t.Fatalf("archive global_tasks %d", cfg.Archive.GlobalTasks)
+	}
 	if cfg.NATS.ClusterAdvertise != "cern-nfs-stateless-01.cern.ch:6222" {
 		t.Fatalf("advertise %s", cfg.NATS.ClusterAdvertise)
 	}

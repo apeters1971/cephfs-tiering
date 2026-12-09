@@ -139,5 +139,10 @@ func mapErr(err error) error {
 	if errors.Is(err, jetstream.ErrKeyExists) {
 		return fmt.Errorf("%w: %v", store.ErrConflict, err)
 	}
+	// A restart can ask for a key before the stream leader is elected.
+	// The server answers at once with no responders. That is transient.
+	if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, nats.ErrTimeout) {
+		return fmt.Errorf("%w: %v", store.ErrUnavailable, err)
+	}
 	return err
 }

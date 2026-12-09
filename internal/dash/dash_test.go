@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 	"cephfs-tiering/internal/config"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/record"
+	"cephfs-tiering/internal/store"
 	"cephfs-tiering/internal/store/memstore"
 	"cephfs-tiering/internal/version"
 )
@@ -58,6 +61,54 @@ func TestClusterTimelineAddsEveryGateway(t *testing.T) {
 	if bk.Incr != 1 || bk.Bytes != 40 {
 		t.Fatalf("backup cluster %+v", bk)
 	}
+}
+
+type unavailableStore struct {
+	store.Store
+	fails int
+}
+
+func (u *unavailableStore) Get(ctx context.Context, key string) ([]byte, uint64, error) {
+	if u.fails > 0 {
+		u.fails--
+		return nil, 0, fmt.Errorf("%w: nats: no responders available for request", store.ErrUnavailable)
+	}
+	return u.Store.Get(ctx, key)
+}
+
+func TestBindRetriesWhileJetStreamHasNoLeader(t *testing.T) {
+	ctx := context.Background()
+	st := &unavailableStore{Store: memstore.New(), fails: 2}
+	s := NewSeries()
+	if err := s.Bind(ctx, "gw-1", st); err != nil {
+		t.Fatal(err)
+	}
+	if st.fails != 0 {
+		t.Fatalf("retries left %d", st.fails)
+	}
+	s.NoteTier(true, 10, false)
+	last := s.Tier()
+	if last[len(last)-1].OK != 1 {
+		t.Fatalf("tier %+v", last[len(last)-1])
+	}
+}
+
+func TestBindDoesNotRetryARealError(t *testing.T) {
+	ctx := context.Background()
+	start := time.Now()
+	err := NewSeries().Bind(ctx, "gw-1", errStore{})
+	if err == nil || errors.Is(err, store.ErrUnavailable) {
+		t.Fatal(err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("retried a permanent error for %s", time.Since(start))
+	}
+}
+
+type errStore struct{ store.Store }
+
+func (errStore) Get(context.Context, string) ([]byte, uint64, error) {
+	return nil, 0, errors.New("boom")
 }
 
 func TestSeriesKeepsTheLatestBucket(t *testing.T) {

@@ -68,6 +68,26 @@ func NewSeries() *Series { return &Series{} }
 
 func histKey(node string) string { return "hist." + node }
 
+// getReady reads a key, retrying while JetStream has no stream leader.
+// A missing key is returned as ErrNotFound. Any other error stops the loop.
+func getReady(ctx context.Context, st store.Store, key string) ([]byte, uint64, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		raw, rev, err := st.Get(ctx, key)
+		if err == nil || !errors.Is(err, store.ErrUnavailable) {
+			return raw, rev, err
+		}
+		if time.Now().After(deadline) {
+			return nil, 0, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 // Bind loads this gateway's saved timeline and publishes later notes to the
 // shared store. A missing record starts an empty timeline.
 func (s *Series) Bind(ctx context.Context, node string, st store.Store) error {
@@ -81,7 +101,7 @@ func (s *Series) Bind(ctx context.Context, node string, st store.Store) error {
 	if st == nil || node == "" {
 		return nil
 	}
-	raw, _, err := st.Get(ctx, histKey(node))
+	raw, _, err := getReady(ctx, st, histKey(node))
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
