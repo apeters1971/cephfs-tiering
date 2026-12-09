@@ -405,11 +405,11 @@ func TestXrdcpComparesChecksums(t *testing.T) {
 
 func TestXrdEnvKeepsSSSWhenTheServiceHasNoHome(t *testing.T) {
 	got := xrdEnv([]string{"PATH=/usr/bin", "HOME=", "XrdSecSSSKT="})
-	if envValue(got, "HOME") != "/root" || envValue(got, "XrdSecSSSKT") != "/root/.xrd/sss.keytab" || envValue(got, "XrdSecPROTOCOL") != "sss" {
+	if envValue(got, "HOME") != "/root" || envValue(got, "XrdSecSSSKT") != "/root/.xrd/sss.keytab" || envValue(got, "XrdSecPROTOCOL") != "" {
 		t.Fatalf("env %v", got)
 	}
-	kept := xrdEnv([]string{"HOME=/root", "XrdSecSSSKT=/etc/xrootd/sss.keytab", "XrdSecPROTOCOL=sss,gsi"})
-	if envValue(kept, "XrdSecSSSKT") != "/etc/xrootd/sss.keytab" || envValue(kept, "XrdSecPROTOCOL") != "sss,gsi" {
+	kept := xrdEnv([]string{"HOME=/root", "XrdSecSSSKT=/etc/xrootd/sss.keytab", "XrdSecPROTOCOL=sss,unix"})
+	if envValue(kept, "XrdSecSSSKT") != "/etc/xrootd/sss.keytab" || envValue(kept, "XrdSecPROTOCOL") != "sss,unix" {
 		t.Fatalf("override lost: %v", kept)
 	}
 }

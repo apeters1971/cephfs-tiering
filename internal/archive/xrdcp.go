@@ -82,26 +82,23 @@ func (x Xrdcp) run(ctx context.Context, src, dst string) error {
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("xrdcp %s protocol=%s keytab=%s: %w (%s)",
-			redactAuthz(dst), envValue(env, "XrdSecPROTOCOL"), envValue(env, "XrdSecSSSKT"),
+		return fmt.Errorf("xrdcp %s keytab=%s: %w (%s)",
+			redactAuthz(dst), envValue(env, "XrdSecSSSKT"),
 			err, redactAuthz(string(out)))
 	}
 	return nil
 }
 
-// xrdEnv fills the variables xrdcp needs to stay on SSS. A system service
-// has no HOME, so the client looks for /.xrd/sss.keytab, fails that
-// protocol, and accepts the next one the server offers, which is unix.
-// An empty value is filled in. A value already set by the unit is kept.
+// xrdEnv supplies the home and SSS keytab a system service does not have.
+// XrdSecPROTOCOL is left unset so xrdcp follows the server order, which
+// includes sss and unix for redirections. An empty value is filled in. A
+// value already set by the unit is kept.
 func xrdEnv(base []string) []string {
 	if envValue(base, "HOME") == "" {
 		base = setEnv(base, "HOME", "/root")
 	}
 	if envValue(base, "XrdSecSSSKT") == "" && envValue(base, "XrdSecsssKT") == "" {
 		base = setEnv(base, "XrdSecSSSKT", "/root/.xrd/sss.keytab")
-	}
-	if envValue(base, "XrdSecPROTOCOL") == "" {
-		base = setEnv(base, "XrdSecPROTOCOL", "sss")
 	}
 	return base
 }
