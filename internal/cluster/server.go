@@ -183,9 +183,11 @@ func Start(ctx context.Context, opt Options) (*Running, error) {
 	return &Running{Server: ns, NC: nc, Store: st, Replicas: replicas}, nil
 }
 
-// Connect opens the bucket on an already running server.
-func Connect(ctx context.Context, rawURL string, auth Auth) (store.Store, *nats.Conn, error) {
-	dial, err := dialOptions(auth, "")
+// Connect opens the bucket on an already running server. advertise is
+// cluster_advertise (host:port). A client URL of 127.0.0.1 is checked
+// against that hostname, which is the name on the gateway certificate.
+func Connect(ctx context.Context, rawURL string, auth Auth, advertise string) (store.Store, *nats.Conn, error) {
+	dial, err := dialOptions(auth, certName(rawURL, advertise))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -207,6 +209,24 @@ func serverName(advertise string) string {
 		return ""
 	}
 	return host
+}
+
+// certName is the hostname to check when rawURL dials an IP or localhost.
+// The gateway certificate carries the cluster advertise name. A URL that
+// already uses a hostname is verified as that name.
+func certName(rawURL, advertise string) string {
+	if advertise == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" || (host != "localhost" && net.ParseIP(host) == nil) {
+		return ""
+	}
+	return serverName(advertise)
 }
 
 // dialOptions presents the shared password and, when configured, the client

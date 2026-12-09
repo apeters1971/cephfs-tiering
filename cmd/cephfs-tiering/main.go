@@ -122,7 +122,7 @@ func status(args []string) {
 	cfg := load(args)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg))
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg), cfg.NATS.ClusterAdvertise)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect %s: %v\n", cfg.ClientURL(), err)
 		os.Exit(1)
@@ -237,7 +237,7 @@ func inject(configPath, path, to string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg))
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg), cfg.NATS.ClusterAdvertise)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
