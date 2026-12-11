@@ -259,6 +259,29 @@
     transition: border-color 120ms, background 120ms;
   }
   .icon-btn:hover { background: var(--surface-2); border-color: var(--line-2); color: var(--ink); }
+  .icon-btn:disabled { opacity: 0.55; cursor: default; }
+
+  .cluster-ctrl {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .switch-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .switch-card.paused { border-color: var(--amber-bd); background: var(--amber-bg); }
+  .switch-name { font-weight: 650; font-size: 14px; }
+  .switch-hint { font-size: 12.5px; color: var(--muted); margin-top: 2px; max-width: 46em; }
+  .switch-meta { font-size: 12.5px; color: var(--ink-2); margin-top: 6px; }
 
   /* Layout */
   main {
@@ -601,6 +624,7 @@
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .queue-hops { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid-2 { grid-template-columns: 1fr; }
+    .cluster-ctrl { grid-template-columns: 1fr; }
     .topbar-inner { padding: 10px 16px; }
     main { padding: 16px 16px 40px; }
   }
@@ -674,6 +698,25 @@
 
 <main>
   <div id="conn-err" class="banner err" style="display:none; margin-bottom:16px"></div>
+
+  <div class="cluster-ctrl" id="cluster-ctrl">
+    <div class="switch-card" id="tier-card">
+      <div>
+        <div class="switch-name">Tier transitions</div>
+        <div class="switch-hint">Close path, offline walk, reconcile, fullness, and the archive policy stop. Recalls and manual migrate keep running. A copy already in progress finishes.</div>
+        <div class="switch-meta" id="tier-meta">Loading…</div>
+      </div>
+      <button class="icon-btn" id="tier-toggle" type="button" disabled>Pause</button>
+    </div>
+    <div class="switch-card" id="backup-card">
+      <div>
+        <div class="switch-name">Backup</div>
+        <div class="switch-hint">Stops scheduling new trees on every gateway. The schedule in the configuration file stays as it is. A tree that has started finishes.</div>
+        <div class="switch-meta" id="backup-meta">Loading…</div>
+      </div>
+      <button class="icon-btn" id="backup-toggle" type="button" disabled>Pause</button>
+    </div>
+  </div>
 
   <!-- OVERVIEW -->
   <section class="view active" id="view-overview">
@@ -819,8 +862,11 @@
   <!-- BACKUP -->
   <section class="view" id="view-backup">
     <div class="stack">
+      <div id="bk-paused-banner" class="banner warn" style="display:none">
+        <span id="bk-paused-text"></span>
+      </div>
       <div id="bk-disabled-banner" class="banner warn" style="display:none">
-        <span>Scheduled HPACK backups are currently turned <strong>off</strong> in this gateway's configuration.</span>
+        <span>Scheduled HPACK backups are turned <strong>off</strong> in this gateway's configuration. The cluster pause is separate from that switch.</span>
         <button class="icon-btn" type="button" onclick="setTab('config')">View configuration</button>
       </div>
 
@@ -904,6 +950,8 @@
 const fmt = new Intl.NumberFormat();
 let lastStats = null;
 let lastCfg = null;
+let lastControl = {};
+let controlBusy = false;
 let tierMetric = "files";
 
 function esc(s) {
@@ -1601,6 +1649,7 @@ async function tick() {
     const s = await res.json();
     lastStats = s;
     errBox.style.display = "none";
+    renderControl(s.control);
 
     document.getElementById("node-tag").textContent = s.node || "gateway";
     if (lastCfg && lastCfg.version) document.getElementById("version-tag").textContent = lastCfg.version;
@@ -1891,6 +1940,81 @@ async function loadConfig() {
     renderConfig(await res.json());
   } catch (_) {}
 }
+
+function relTime(iso) {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (!t) return "";
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 45) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+
+function controlMeta(paused, by, at) {
+  const when = relTime(at);
+  if (!by) return paused ? "Paused on every gateway" : "Running on every gateway";
+  if (paused) return "Paused by " + by + (when ? " · " + when : "");
+  return "Running · resumed by " + by + (when ? " · " + when : "");
+}
+
+function renderControl(c) {
+  c = c || {};
+  lastControl = c;
+  const tier = !!c.tier_paused;
+  const bk = !!c.backup_paused;
+  document.getElementById("tier-card").className = "switch-card" + (tier ? " paused" : "");
+  document.getElementById("backup-card").className = "switch-card" + (bk ? " paused" : "");
+  document.getElementById("tier-meta").textContent = controlMeta(tier, c.tier_by, c.tier_at);
+  document.getElementById("backup-meta").textContent = controlMeta(bk, c.backup_by, c.backup_at);
+  const tierBtn = document.getElementById("tier-toggle");
+  const bkBtn = document.getElementById("backup-toggle");
+  tierBtn.textContent = tier ? "Resume" : "Pause";
+  bkBtn.textContent = bk ? "Resume" : "Pause";
+  tierBtn.disabled = controlBusy;
+  bkBtn.disabled = controlBusy;
+  const pausedBanner = document.getElementById("bk-paused-banner");
+  if (bk) {
+    pausedBanner.style.display = "flex";
+    const who = c.backup_by ? " by " + c.backup_by : "";
+    const when = c.backup_at ? " (" + relTime(c.backup_at) + ")" : "";
+    document.getElementById("bk-paused-text").textContent =
+      "Scheduled backups are paused on every gateway" + who + when + ". A tree that has already started will finish.";
+  } else {
+    pausedBanner.style.display = "none";
+  }
+}
+
+async function setControl(field, paused) {
+  const label = field === "tier_paused" ? "tier transitions" : "scheduled backups";
+  const verb = paused ? "Pause" : "Resume";
+  if (!confirm(verb + " " + label + " on every gateway?")) return;
+  controlBusy = true;
+  renderControl(lastControl);
+  try {
+    const res = await fetch("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: paused })
+    });
+    if (!res.ok) throw new Error((await res.text()) || ("HTTP " + res.status));
+    renderControl(await res.json());
+    tick();
+  } catch (err) {
+    alert("Could not update cluster control: " + err.message);
+  } finally {
+    controlBusy = false;
+    renderControl(lastControl);
+  }
+}
+
+document.getElementById("tier-toggle").addEventListener("click", () => {
+  setControl("tier_paused", !lastControl.tier_paused);
+});
+document.getElementById("backup-toggle").addEventListener("click", () => {
+  setControl("backup_paused", !lastControl.backup_paused);
+});
 
 document.getElementById("refresh-btn").addEventListener("click", () => { tick(); loadConfig(); });
 

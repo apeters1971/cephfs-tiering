@@ -15,6 +15,7 @@ import (
 	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/cluster"
 	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/control"
 	"cephfs-tiering/internal/dash"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/manual"
@@ -40,6 +41,10 @@ have work. A gateway that stops heartbeating loses its share on the next round.
 
   cephfs-tiering run -c /etc/cephfs-tiering/config.yaml
   cephfs-tiering status -c /etc/cephfs-tiering/config.yaml
+  cephfs-tiering pause -c /etc/cephfs-tiering/config.yaml -tier
+  cephfs-tiering pause -c /etc/cephfs-tiering/config.yaml -backup
+  cephfs-tiering resume -c /etc/cephfs-tiering/config.yaml -tier
+  cephfs-tiering resume -c /etc/cephfs-tiering/config.yaml -backup
   cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to capacity /mnt/cephfs/path
   cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to performance /mnt/cephfs/path
   cephfs-tiering migrate -c /etc/cephfs-tiering/config.yaml -to archive /mnt/cephfs/path
@@ -55,6 +60,10 @@ func main() {
 		run(os.Args[2:])
 	case "status":
 		status(os.Args[2:])
+	case "pause":
+		setControl(os.Args[2:], true)
+	case "resume":
+		setControl(os.Args[2:], false)
 	case "enqueue":
 		enqueue(os.Args[2:])
 	case "migrate":
@@ -133,6 +142,12 @@ func status(args []string) {
 		fmt.Fprintf(os.Stderr, "gateways: %v\n", err)
 		os.Exit(1)
 	}
+	ctrl, err := control.Load(ctx, st)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "control: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("control: tier=%s backup=%s\n", controlLine(ctrl.TierPaused, ctrl.TierBy, ctrl.TierAt), controlLine(ctrl.BackupPaused, ctrl.BackupBy, ctrl.BackupAt))
 	fmt.Println("gateways:")
 	now := time.Now()
 	for _, kv := range gws {
@@ -250,6 +265,61 @@ func inject(configPath, path, to string) {
 		os.Exit(1)
 	}
 	fmt.Printf("queued %s -> %s (%s)\n", path, to, key)
+}
+
+func setControl(args []string, paused bool) {
+	fs := flag.NewFlagSet("control", flag.ExitOnError)
+	configPath := fs.String("c", "", "config file")
+	tier := fs.Bool("tier", false, "pause or resume tier transitions")
+	backup := fs.Bool("backup", false, "pause or resume scheduled backups")
+	_ = fs.Parse(args)
+	if *configPath == "" || (!*tier && !*backup) {
+		fmt.Fprintln(os.Stderr, "usage: cephfs-tiering pause|resume -c config.yaml [-tier] [-backup]")
+		os.Exit(2)
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	patch := control.Patch{}
+	if *tier {
+		v := paused
+		patch.TierPaused = &v
+	}
+	if *backup {
+		v := paused
+		patch.BackupPaused = &v
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, nc, err := cluster.Connect(ctx, cfg.ClientURL(), natsAuth(cfg), cfg.NATS.ClusterAdvertise)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer nc.Close()
+	got, err := control.Apply(ctx, st, cfg.NodeID, time.Now(), patch)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "control: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("tier transitions: %s\n", controlLine(got.TierPaused, got.TierBy, got.TierAt))
+	fmt.Printf("backup: %s\n", controlLine(got.BackupPaused, got.BackupBy, got.BackupAt))
+}
+
+func controlLine(paused bool, by string, at int64) string {
+	if by == "" {
+		if paused {
+			return "paused"
+		}
+		return "running"
+	}
+	when := time.Unix(0, at).UTC().Format(time.RFC3339)
+	if paused {
+		return fmt.Sprintf("paused by %s at %s", by, when)
+	}
+	return fmt.Sprintf("running, resumed by %s at %s", by, when)
 }
 
 func natsAuth(cfg config.Config) cluster.Auth {

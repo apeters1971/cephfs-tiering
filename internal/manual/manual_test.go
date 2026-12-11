@@ -33,7 +33,7 @@ func TestQueueDemoteAndPromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != record.StateHot || got.Target != record.TargetCold || !got.Force {
+	if got.State != record.StateHot || got.Target != record.TargetCold || !got.Force || !got.Manual {
 		t.Fatalf("demote %#v", got)
 	}
 	if _, err := Queue(ctx, st, "/mnt/a", 1, info(), record.TargetHot, "performance", seen); err != nil {

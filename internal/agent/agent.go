@@ -22,6 +22,7 @@ import (
 	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/backup"
 	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/control"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/migrate"
@@ -69,6 +70,9 @@ type Agent struct {
 	table []volume.Entry
 	devs  map[int]uint64
 	usage map[string]usageSample
+
+	ctrl   control.State
+	ctrlAt time.Time
 }
 
 const openSubject = "cephfs.tiering.isopen."
@@ -213,6 +217,9 @@ func (a *Agent) consume(ctx context.Context) {
 }
 
 func (a *Agent) observe(ctx context.Context, c probe.Candidate) {
+	if a.tierPaused(ctx) {
+		return
+	}
 	path, vol, ok := a.onVolume(c.Path)
 	if !ok {
 		return
@@ -283,6 +290,7 @@ func (a *Agent) launch(ctx context.Context) {
 	if a.probe != nil && a.probe.Degraded() {
 		return
 	}
+	paused := a.tierPaused(ctx)
 	a.refreshRate(ctx)
 	room := a.cfg.Gateway.MaxTasks - int(a.active.Load())
 	archiveRoom := a.archiveLimit() - int(a.archiveActive.Load())
@@ -291,6 +299,10 @@ func (a *Agent) launch(ctx context.Context) {
 	}
 	keys := a.takePending((room + archiveRoom + 1) * 4)
 	for _, key := range keys {
+		if paused && a.holdForResume(ctx, key) {
+			a.enqueue(key)
+			continue
+		}
 		kind := a.jobKind(ctx, key)
 		if kind == "" {
 			continue
@@ -608,6 +620,9 @@ func (a *Agent) claim(ctx context.Context, key string) (record.File, uint64, boo
 	if !claimable(rec, now) {
 		return record.File{}, 0, false
 	}
+	if a.tierPaused(ctx) && !rec.Manual && !rec.ToRecall() {
+		return record.File{}, 0, false
+	}
 	var seen time.Time
 	if rec.Seen != 0 {
 		seen = time.Unix(0, rec.Seen)
@@ -775,23 +790,42 @@ func (a *Agent) offlineLoop(ctx context.Context) {
 		interval = 24 * time.Hour
 	}
 	// Membership has to exist before a gateway can decide it leads the scan.
+	// The minute tick notices a pause lifting, so a walk that was skipped
+	// starts again without waiting out the whole interval.
+	var last time.Time
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
-	tick := time.NewTicker(interval)
+	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			a.runScan(ctx)
+			last = a.maybeScan(ctx, last, interval)
 		case <-tick.C:
-			a.runScan(ctx)
+			last = a.maybeScan(ctx, last, interval)
 		}
 	}
 }
 
+func (a *Agent) maybeScan(ctx context.Context, last time.Time, interval time.Duration) time.Time {
+	if a.tierPaused(ctx) && a.cfg.Archive.Endpoint == "" {
+		return last
+	}
+	if !last.IsZero() && time.Since(last) < interval {
+		return last
+	}
+	a.runScan(ctx)
+	return time.Now()
+}
+
 func (a *Agent) runScan(ctx context.Context) {
+	// With no tape endpoint a pause has nothing to discover, so the walk
+	// waits. Recalls and user archive xattrs still need the walk.
+	if a.tierPaused(ctx) && a.cfg.Archive.Endpoint == "" {
+		return
+	}
 	a.refreshRate(ctx)
 	if !a.scanLeader() {
 		return
@@ -876,13 +910,20 @@ func (a *Agent) consider(ctx context.Context, set policy.Set, path string, info 
 		return false
 	}
 	hot, warm := a.cfg.Pools(mount)
+	paused := a.tierPaused(ctx)
 	if a.cfg.Archive.Endpoint != "" {
-		if to, recall, ok := a.tapeAction(path, info, now); ok {
+		if to, recall, hand, ok := a.tapeAction(path, info, now); ok {
+			if paused && to != record.TargetRecall && !hand {
+				return false
+			}
 			if to == record.TargetRecall && recall == "capacity" && warm == "" {
 				return false
 			}
-			return a.queueTape(ctx, vol, c, to, recall)
+			return a.queueTape(ctx, vol, c, to, recall, hand)
 		}
+	}
+	if paused {
+		return false
 	}
 	wantCold := set.Match(a.meta(path, info), now)
 	if !a.cfg.Policy.Offline.Reconcile {
@@ -943,22 +984,24 @@ func (a *Agent) layoutTier(path string) (onCold, known bool) {
 
 // tapeAction reports a tape copy or a recall. An archived file is not
 // demoted or promoted by the pool policy.
-func (a *Agent) tapeAction(path string, info fsys.Info, now time.Time) (to, recall string, ok bool) {
+// tapeAction reports a tape copy or a recall. hand is a user xattr, which
+// a cluster pause still honours. Policy matches are not hand requests.
+func (a *Agent) tapeAction(path string, info fsys.Info, now time.Time) (to, recall string, hand, ok bool) {
 	if archive.OnTape(a.fs, path) {
 		if dest, yes := archive.RecallTo(a.fs, path); yes {
-			return record.TargetRecall, dest, true
+			return record.TargetRecall, dest, true, true
 		}
-		return "", "", false
+		return "", "", false, false
 	}
 	if archive.Requested(a.fs, path) {
-		return record.TargetArchive, "", true
+		return record.TargetArchive, "", true, true
 	}
 	if !a.cfg.Policy.Archive.Enabled {
-		return "", "", false
+		return "", "", false, false
 	}
 	if len(a.cfg.Policy.HotExtensions) > 0 &&
 		!(policy.Set{Hot: a.cfg.Policy.HotExtensions}).Match(policy.Meta{Name: filepath.Base(path), Size: 1}, now) {
-		return "", "", false
+		return "", "", false, false
 	}
 	root, ok := a.volumeOf(path)
 	if !ok {
@@ -966,20 +1009,20 @@ func (a *Agent) tapeAction(path string, info fsys.Info, now time.Time) (to, reca
 	}
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	rule := a.cfg.ArchiveRule()
 	if rule.Match(rel, filepath.Base(path), info.Size, info.AccessTime, info.ModTime, now) {
-		return record.TargetArchive, "", true
+		return record.TargetArchive, "", false, true
 	}
-	return "", "", false
+	return "", "", false, false
 }
 
-func (a *Agent) queueTape(ctx context.Context, vol int, c probe.Candidate, to, recall string) bool {
+func (a *Agent) queueTape(ctx context.Context, vol int, c probe.Candidate, to, recall string, hand bool) bool {
 	now := time.Now().UnixNano()
 	rec := record.File{
 		Path: c.Path, Vol: vol, Dev: c.Dev, Inode: c.Inode, Size: c.Size,
-		Seen: now, Target: to, RecallTo: recall, Force: true,
+		Seen: now, Target: to, RecallTo: recall, Force: true, Manual: hand,
 	}
 	switch to {
 	case record.TargetArchive:
@@ -1015,7 +1058,7 @@ func (a *Agent) queueTape(ctx context.Context, vol int, c probe.Candidate, to, r
 	case record.StateClaimed, record.StateMigrating:
 		return false
 	case record.StateArchive:
-		if to == record.TargetArchive {
+		if to == record.TargetArchive && (!hand || cur.Manual) {
 			return false
 		}
 	case record.StateRecall:
@@ -1034,6 +1077,7 @@ func (a *Agent) queueTape(ctx context.Context, vol int, c probe.Candidate, to, r
 	cur.RecallTo = rec.RecallTo
 	cur.Recalled = false
 	cur.Force = true
+	cur.Manual = rec.Manual
 	cur.State = rec.State
 	cur.Tier = rec.Tier
 	cur.Owner = ""
@@ -1285,6 +1329,63 @@ func (a *Agent) liveIDs() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.live...)
+}
+
+// holdForResume reports a claimable automatic record. launch puts it back
+// on the local queue so the pause does not drop it.
+func (a *Agent) holdForResume(ctx context.Context, key string) bool {
+	raw, _, err := a.store.Get(ctx, key)
+	if err != nil {
+		return false
+	}
+	rec, err := record.Unmarshal(raw)
+	if err != nil || !claimable(rec, time.Now()) {
+		return false
+	}
+	return !rec.Manual && !rec.ToRecall()
+}
+
+const controlFresh = time.Second
+
+func (a *Agent) tierPaused(ctx context.Context) bool {
+	return a.controlState(ctx).TierPaused
+}
+
+func (a *Agent) backupPaused(ctx context.Context) bool {
+	return a.controlState(ctx).BackupPaused
+}
+
+// controlState caches the cluster pause for a second. A read error keeps
+// the last value, and a missing document is not a pause.
+func (a *Agent) controlState(ctx context.Context) control.State {
+	a.mu.Lock()
+	cur := a.ctrl
+	fresh := !a.ctrlAt.IsZero() && time.Since(a.ctrlAt) < controlFresh
+	a.mu.Unlock()
+	if fresh {
+		return cur
+	}
+	st, err := control.Load(ctx, a.store)
+	if err != nil {
+		a.mu.Lock()
+		a.ctrlAt = time.Now()
+		a.mu.Unlock()
+		if ctx.Err() == nil {
+			a.log.Warn("cluster control", "err", err)
+		}
+		return cur
+	}
+	a.mu.Lock()
+	prev := a.ctrl
+	a.ctrl = st
+	a.ctrlAt = time.Now()
+	a.mu.Unlock()
+	if st.TierPaused != prev.TierPaused || st.BackupPaused != prev.BackupPaused {
+		a.log.Info("cluster control",
+			"tier_paused", st.TierPaused, "tier_by", st.TierBy,
+			"backup_paused", st.BackupPaused, "backup_by", st.BackupBy)
+	}
+	return st
 }
 
 func (a *Agent) enqueue(key string) {

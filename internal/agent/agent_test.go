@@ -9,6 +9,7 @@ import (
 
 	"cephfs-tiering/internal/archive"
 	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/control"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/probe"
 	"cephfs-tiering/internal/record"
@@ -357,6 +358,123 @@ func TestDemotionUsesTheFilesystemWarmPool(t *testing.T) {
 	ag.runClaimed(context.Background(), keys[0], rec, rev)
 	if got := fs.LayoutPool(path); got != "dhome00_data_cold" {
 		t.Fatalf("pool %q", got)
+	}
+}
+
+func TestTierPauseSkipsAutomaticWork(t *testing.T) {
+	fs := fsys.NewMem()
+	fs.Mkdir("/mnt")
+	fs.Mkdir("/mnt/data")
+	old := time.Now().Add(-48 * time.Hour)
+	fs.Seed("/mnt/data/log-old.dat", 1, 4, []byte("0123456789"))
+	fs.SetTimes("/mnt/data/log-old.dat", old, old)
+	fs.Seed("/mnt/data/keep.dat", 1, 6, []byte("0123456789"))
+	if err := fs.SetXattr("/mnt/data/keep.dat", archive.XattrArchive, "1"); err != nil {
+		t.Fatal(err)
+	}
+	fs.Seed("/mnt/data/back.dat", 1, 7, []byte("x"))
+	if err := fs.SetXattr("/mnt/data/back.dat", archive.XattrState, "archive"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SetXattr("/mnt/data/back.dat", archive.XattrRecall, "capacity"); err != nil {
+		t.Fatal(err)
+	}
+	fs.SetXattr("/mnt", "ceph.dir.rctime", "1.0")
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/mnt", HotPool: "hot", ColdPool: "cold",
+		MinSize: 1, TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		MinIdle: config.Duration(0), LockTTL: config.Duration(time.Minute),
+		Gateway: config.GatewayConfig{MaxTasks: 2},
+		Archive: config.ArchiveConfig{Endpoint: "root://eos:1094", Prefix: "/tape"},
+		Policy: config.PolicyConfig{
+			Realtime: config.RealtimePolicy{MinBytes: 1},
+			Archive: config.ArchivePolicy{
+				Enabled: true, MinBytes: 1, AccessAge: config.Duration(24 * time.Hour),
+				ModifyAge: config.Duration(24 * time.Hour), Prefixes: []string{"data"}, Names: []string{"log-"},
+			},
+		},
+	}
+	st := memstore.New()
+	ctx := context.Background()
+	on := true
+	if _, err := control.Apply(ctx, st, "gw1", time.Now(), control.Patch{TierPaused: &on}); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.observe(ctx, probe.Candidate{Path: "/mnt/data/fresh.dat", Dev: 1, Inode: 3, Size: 100})
+	if keys := ag.takePending(10); len(keys) != 0 {
+		t.Fatalf("close path queued %v", keys)
+	}
+	ag.runScan(ctx)
+	if _, _, err := st.Get(ctx, record.FileKey(0, 4)); err == nil {
+		t.Fatal("archive policy queued a file while paused")
+	}
+	raw, _, err := st.Get(ctx, record.FileKey(0, 6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StateArchive || !got.Manual {
+		t.Fatalf("xattr archive %+v", got)
+	}
+	raw, _, err = st.Get(ctx, record.FileKey(0, 7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StateRecall || got.RecallTo != "capacity" {
+		t.Fatalf("recall %+v", got)
+	}
+
+	auto := record.File{Path: "/mnt/auto", Inode: 1, Dev: 1, Size: 10, State: record.StateHot, Seen: 1}
+	buf, err := auto.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoKey := record.FileKey(0, 1)
+	if _, err := st.Create(ctx, autoKey, buf); err != nil {
+		t.Fatal(err)
+	}
+	ag.takePending(10)
+	ag.enqueue(autoKey)
+	ag.ctrlAt = time.Time{}
+	ag.launch(ctx)
+	raw, _, err = st.Get(ctx, autoKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = record.Unmarshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != record.StateHot || got.Owner != "" {
+		t.Fatalf("automatic claim while paused: %+v", got)
+	}
+	if keys := ag.takePending(10); len(keys) != 1 || keys[0] != autoKey {
+		t.Fatalf("pending %#v", keys)
+	}
+	hand := record.File{Path: "/mnt/hand", Inode: 2, Dev: 1, Size: 10, State: record.StateHot, Manual: true, Seen: 1}
+	buf, err = hand.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := ag.claim(ctx, record.FileKey(0, 6)); !ok {
+		t.Fatal("user archive was not claimed")
+	}
+	if _, err := st.Create(ctx, record.FileKey(0, 2), buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := ag.claim(ctx, record.FileKey(0, 2)); !ok {
+		t.Fatal("manual migrate was not claimed")
+	}
+	if _, _, ok := ag.claim(ctx, record.FileKey(0, 7)); !ok {
+		t.Fatal("recall was not claimed")
 	}
 }
 

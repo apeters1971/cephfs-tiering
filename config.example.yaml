@@ -17,6 +17,12 @@
 # Every gateway should advertise the same global numbers; the smallest
 # non-zero value wins. A gateway that misses heartbeats (about 6s) drops out
 # and its share is given to the ones that remain.
+#
+# Pausing tier transitions or backup is not a setting in this file. The
+# dashboard and `cephfs-tiering pause` write one document in the shared
+# store, and every gateway follows it. Recalls and `migrate` keep running
+# while tier transitions are paused. A copy or hpack that has already
+# started finishes. With no document, the enabled flags below are what runs.
 
 node_id: ${hostname}
 # The tree knfsd exports. hpack walks this path.

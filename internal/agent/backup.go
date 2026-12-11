@@ -34,6 +34,9 @@ func (a *Agent) backupLoop(ctx context.Context) {
 }
 
 func (a *Agent) backupPass(ctx context.Context) {
+	if a.backupPaused(ctx) {
+		return
+	}
 	if !a.backupBusy.CompareAndSwap(false, true) {
 		return
 	}
@@ -59,7 +62,7 @@ func (a *Agent) backupPass(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			for tree := range jobs {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || a.backupPaused(ctx) {
 					continue
 				}
 				a.backupTree(ctx, tree)

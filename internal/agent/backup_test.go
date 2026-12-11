@@ -12,6 +12,7 @@ import (
 
 	"cephfs-tiering/internal/backup"
 	"cephfs-tiering/internal/config"
+	"cephfs-tiering/internal/control"
 	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/record"
@@ -105,6 +106,38 @@ func TestBackupLeavesALiveOwnersTreeAlone(t *testing.T) {
 	ag.backupPass(context.Background())
 	if len(run.argv) != 0 {
 		t.Fatalf("ran %v", run.argv)
+	}
+}
+
+func TestBackupPauseDoesNotStartATree(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Nanosecond),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: t.TempDir(), ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	st := memstore.New()
+	ctx := context.Background()
+	on := true
+	if _, err := control.Apply(ctx, st, "gw-1", time.Now(), control.Patch{BackupPaused: &on}); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	run := &fakeHpack{}
+	ag.backupRun = run
+	ag.backupPass(ctx)
+	if len(run.argv) != 0 {
+		t.Fatalf("ran %v", run.argv)
+	}
+	if _, _, err := st.Get(ctx, backup.Key("a/alice")); err == nil {
+		t.Fatal("claimed a tree while backups are paused")
 	}
 }
 

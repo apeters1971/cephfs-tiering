@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"cephfs-tiering/internal/backup"
+	"cephfs-tiering/internal/control"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/record"
 	"cephfs-tiering/internal/store"
@@ -106,16 +107,47 @@ type Backups struct {
 	Active    []RunningBackup `json:"active"`
 }
 
+// ControlStatus is the cluster pause, the same document on every gateway.
+// At is RFC3339 in UTC. By is the gateway that last changed that switch.
+type ControlStatus struct {
+	TierPaused   bool   `json:"tier_paused"`
+	TierBy       string `json:"tier_by,omitempty"`
+	TierAt       string `json:"tier_at,omitempty"`
+	BackupPaused bool   `json:"backup_paused"`
+	BackupBy     string `json:"backup_by,omitempty"`
+	BackupAt     string `json:"backup_at,omitempty"`
+}
+
 // View is one dashboard sample.
 type View struct {
 	Node           string          `json:"node"`
 	Gateways       int             `json:"gateways"`
 	GatewayList    []GatewayStatus `json:"gateway_list,omitempty"`
 	Now            time.Time       `json:"now"`
+	Control        ControlStatus   `json:"control"`
 	Tiering        Tiering         `json:"tiering"`
 	Timeline       []Point         `json:"timeline"`
 	Backup         Backups         `json:"backup"`
 	BackupTimeline []Point         `json:"backup_timeline"`
+}
+
+// ControlView formats a pause document for the page.
+func ControlView(s control.State) ControlStatus {
+	return ControlStatus{
+		TierPaused:   s.TierPaused,
+		TierBy:       s.TierBy,
+		TierAt:       rfc3339(s.TierAt),
+		BackupPaused: s.BackupPaused,
+		BackupBy:     s.BackupBy,
+		BackupAt:     rfc3339(s.BackupAt),
+	}
+}
+
+func rfc3339(ns int64) string {
+	if ns == 0 {
+		return ""
+	}
+	return time.Unix(0, ns).UTC().Format(time.RFC3339)
 }
 
 // Snapshot reads the shared store. Counts and both timelines include every gateway.
@@ -125,8 +157,13 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
+	ctrl, err := control.Load(ctx, st)
+	if err != nil {
+		return View{}, err
+	}
 	view := View{
 		Node: node, Now: now,
+		Control:  ControlView(ctrl),
 		Timeline: tier, BackupTimeline: back,
 		Tiering: Tiering{
 			ByState: map[string]int{},

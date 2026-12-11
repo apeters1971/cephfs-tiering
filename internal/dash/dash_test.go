@@ -308,6 +308,9 @@ func TestStartServesThePage(t *testing.T) {
 	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") {
 		t.Fatalf("page %s", body)
 	}
+	if !strings.Contains(string(body), `id="tier-toggle"`) || !strings.Contains(string(body), `id="backup-toggle"`) {
+		t.Fatal("page has no cluster pause switches")
+	}
 	if !strings.Contains(string(body), `id="version-tag"`) || !strings.Contains(string(body), version.String()) {
 		t.Fatal("page does not show the running version")
 	}
@@ -398,6 +401,56 @@ nats:
 	}
 	if !strings.Contains(rec.Body.String(), `"warm_disabled":true`) {
 		t.Fatalf("body %s", rec.Body.String())
+	}
+}
+
+func TestControlSwitchIsShared(t *testing.T) {
+	st := memstore.New()
+	h := &handler{node: "gw-1", store: st, cfg: config.Config{NodeID: "gw-1"}}
+	post := func(body string) ControlStatus {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/control", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+		var got ControlStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := post(`{"tier_paused":true}`)
+	if !got.TierPaused || got.TierBy != "gw-1" || got.TierAt == "" || got.BackupPaused {
+		t.Fatalf("%+v", got)
+	}
+	got = post(`{"backup_paused":true}`)
+	if !got.TierPaused || got.TierBy != "gw-1" || !got.BackupPaused || got.BackupBy != "gw-1" {
+		t.Fatalf("both %+v", got)
+	}
+	view, err := Snapshot(context.Background(), "gw-2", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Control.TierPaused || !view.Control.BackupPaused || view.Control.TierBy != "gw-1" {
+		t.Fatalf("snapshot %+v", view.Control)
+	}
+	got = post(`{"tier_paused":false}`)
+	if got.TierPaused || !got.BackupPaused || got.TierBy != "gw-1" {
+		t.Fatalf("resumed %+v", got)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/control", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/control", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("get %d", rec.Code)
 	}
 }
 
