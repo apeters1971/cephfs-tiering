@@ -143,10 +143,12 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	putFile(t, st, record.File{Path: "/c", Dev: 1, Inode: 3, Size: 30, State: record.StateCold})
 	putFile(t, st, record.File{Path: "/e", Dev: 1, Inode: 5, Vol: 1, Size: 100, State: record.StatePromoted, Recalled: true})
 	putFile(t, st, record.File{Path: "/d", Dev: 1, Inode: 4, Size: 40, State: record.StateError, LastError: "pool full"})
+	started := time.Now().Add(-2 * time.Minute).UnixNano()
 	raw, _ := json.Marshal(backup.State{
 		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000, BaseCompressed: 250,
 		Incr: "incr-1", IncrBytes: 400, IncrCompressed: 40, TreeBytes: 5000,
 		BusyUntil: time.Now().Add(time.Minute).UnixNano(),
+		Started:   started, Progress: "Squashfs: 12.5% 100/800 files",
 	})
 	if _, err := st.Create(ctx, backup.Key("home/a"), raw); err != nil {
 		t.Fatal(err)
@@ -189,7 +191,7 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 || view.Backup.TreeBytes != 5000 || view.Backup.BackupBytes != 290 {
 		t.Fatalf("backup %+v", view.Backup)
 	}
-	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" {
+	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" || view.Backup.Active[0].Progress != "Squashfs: 12.5% 100/800 files" || view.Backup.Active[0].Started != started/int64(time.Second) {
 		t.Fatalf("active %+v", view.Backup.Active)
 	}
 	if view.Gateways != 1 || len(view.GatewayList) != 1 || !view.GatewayList[0].Self || !view.GatewayList[0].Live {

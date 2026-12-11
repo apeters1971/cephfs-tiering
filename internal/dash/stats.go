@@ -89,10 +89,13 @@ type Tiering struct {
 }
 
 // RunningBackup is one tree whose lease says a backup is in progress.
+// Started is unix seconds. Progress is the latest hpack or hmerge line.
 type RunningBackup struct {
-	Path  string `json:"path"`
-	Owner string `json:"owner"`
-	Kind  string `json:"kind"`
+	Path     string `json:"path"`
+	Owner    string `json:"owner"`
+	Kind     string `json:"kind"`
+	Progress string `json:"progress,omitempty"`
+	Started  int64  `json:"started,omitempty"`
 }
 
 // Backups is the current backup records in the shared store.
@@ -302,6 +305,7 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 			view.Backup.Running++
 			view.Backup.Active = append(view.Backup.Active, RunningBackup{
 				Path: st.Path, Owner: st.Owner, Kind: backupKind(st),
+				Progress: st.Progress, Started: startedSeconds(st.Started),
 			})
 		}
 	}
@@ -348,6 +352,13 @@ func fileItem(rec record.File) FileItem {
 		Attempts: rec.Attempts,
 		Error:    rec.LastError,
 	}
+}
+
+func startedSeconds(ns int64) int64 {
+	if ns <= 0 {
+		return 0
+	}
+	return ns / int64(time.Second)
 }
 
 func backupKind(st backup.State) string {

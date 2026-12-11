@@ -934,8 +934,8 @@
         <div class="panel-body flush">
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
-              <tbody id="active"><tr class="empty-row"><td colspan="3">Nothing is running.</td></tr></tbody>
+              <thead><tr><th>Tree</th><th>Kind</th><th>Progress</th><th>Gateway</th></tr></thead>
+              <tbody id="active"><tr class="empty-row"><td colspan="4">Nothing is running.</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -965,6 +965,21 @@ let lastControl = {};
 let controlBusy = false;
 let tierMetric = "files";
 
+function since(sec) {
+  if (!sec) return "";
+  let s = Math.floor(Date.now() / 1000 - sec);
+  if (s < 0) s = 0;
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.floor(m / 60);
+  return h + "h " + (m % 60) + "m";
+}
+function backupProgress(r) {
+  const status = r.progress || "starting";
+  const age = since(r.started);
+  return age ? status + " · " + age : status;
+}
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -1772,9 +1787,10 @@ async function tick() {
       ? bkRows.map(r => `<tr>
           <td class="path-cell">${esc(r.path)}</td>
           <td><span class="pill blue">${esc(r.kind)}</span></td>
+          <td>${esc(backupProgress(r))}</td>
           <td class="mono nowrap">${esc(r.owner)}</td>
         </tr>`).join("")
-      : `<tr class="empty-row"><td colspan="3">Nothing is running.</td></tr>`;
+      : `<tr class="empty-row"><td colspan="4">Nothing is running.</td></tr>`;
   } catch (err) {
     document.getElementById("pulse").className = "pulse bad";
     errBox.style.display = "flex";

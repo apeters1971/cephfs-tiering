@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -232,6 +233,36 @@ func TestEmptyTokenIsOmitted(t *testing.T) {
 	}
 }
 
+func TestCleanStatusDropsTheProgressBar(t *testing.T) {
+	got := CleanStatus("\r\x1b[2KSquashfs: [\x1b[42m \x1b[0m\x1b[100m \x1b[0m] 12.5% 100/800 files  1.2 GiB / 10 GiB   ")
+	want := "Squashfs: 12.5% 100/800 files 1.2 GiB / 10 GiB"
+	if got != want {
+		t.Fatal(got)
+	}
+	if CleanStatus(`{"sizes":{"uncompressed_bytes":3}}`) != "" {
+		t.Fatal("json was treated as a status line")
+	}
+	if CleanStatus("Extracting base squashfs image...") != "Extracting base squashfs image..." {
+		t.Fatal(CleanStatus("Extracting base squashfs image..."))
+	}
+}
+
+func TestRunWatchReportsProgress(t *testing.T) {
+	var got []string
+	out, err := (Command{}).RunWatch(context.Background(), []string{
+		"sh", "-c", `printf 'Squashfs: [\033[42m \033[0m] 10%%\rExtracting base squashfs image...\n{"sizes":{"uncompressed_bytes":3}}'`,
+	}, func(line string) { got = append(got, line) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "Squashfs: 10%" || got[1] != "Extracting base squashfs image..." {
+		t.Fatalf("lines %q", got)
+	}
+	if !bytes.Contains(out, []byte(`"uncompressed_bytes":3`)) {
+		t.Fatalf("tail %s", out)
+	}
+}
+
 func TestTreeZipKeepsTheUserPrefix(t *testing.T) {
 	got := TreeZip("root://eos:1094//tape/hpack/", "cern/home/a/alice")
 	want := "root://eos:1094//tape/hpack/cern/home/a/alice"
@@ -240,23 +271,85 @@ func TestTreeZipKeepsTheUserPrefix(t *testing.T) {
 	}
 }
 
+func TestTreePrefixKeepsARemoteArchive(t *testing.T) {
+	got := TreePrefix("root://eos.example.org//eos/meta/", "a/alice")
+	want := "root://eos.example.org//eos/meta/a/alice"
+	if got != want {
+		t.Fatal(got)
+	}
+	local := TreePrefix("/var/lib/cephfs-tiering/backup", "a/alice")
+	if local != filepath.Join("/var/lib/cephfs-tiering/backup", "a", "alice") {
+		t.Fatal(local)
+	}
+}
+
+func TestRemoteArchivePassesRemote(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	prefix := "root://eos.example.org//eos/meta/a/alice"
+	run := &stdoutRun{body: []byte("staging\n{\"sizes\":{\"uncompressed_bytes\":40,\"compressed_bytes\":10}}\n")}
+	st, drop, err := Execute(context.Background(), run, State{}, Request{
+		Bin: "hpack", MergeBin: "hmerge", Source: "/data",
+		Prefix: prefix, Zip: "s3://bulk-bucket/hpack/a/alice",
+		VolumeSize: "10G", Remote: true, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drop) != 0 || st.BaseBytes != 40 || st.BaseCompressed != 10 || !strings.HasPrefix(st.Base, "full-") {
+		t.Fatalf("state %+v drop %v", st, drop)
+	}
+	argv := run.argv[0]
+	if argv[1] != "/data" || argv[2] != prefix || !contains(argv, "--remote") || !contains(argv, "--zip-prefix=s3://bulk-bucket/hpack/a/alice") {
+		t.Fatalf("argv %v", argv)
+	}
+	if contains(argv, "--remote=s3://bulk-bucket/hpack/a/alice") {
+		t.Fatalf("zip prefix was folded into --remote: %v", argv)
+	}
+
+	st.PendingMerge = true
+	st.Incr = "incr-2026-12-11_12-00-00"
+	st.IncrBytes = 10
+	_, _, err = Execute(context.Background(), run, st, Request{
+		Bin: "hpack", MergeBin: "hmerge", Source: "/data",
+		Prefix: prefix, Zip: "s3://bulk-bucket/hpack/a/alice",
+		Remote: true, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeArgv := run.argv[1]
+	if mergeArgv[0] != "hmerge" || mergeArgv[1] != prefix || !contains(mergeArgv, "--remote") {
+		t.Fatalf("hmerge argv %v", mergeArgv)
+	}
+}
+
+type stdoutRun struct {
+	body []byte
+	argv [][]string
+}
+
+func (s *stdoutRun) Run(_ context.Context, argv []string) ([]byte, error) {
+	s.argv = append(s.argv, append([]string(nil), argv...))
+	return s.body, nil
+}
+
 type script struct {
 	argv  [][]string
 	bytes map[string]int64
 }
 
-func (s *script) Run(_ context.Context, argv []string) error {
+func (s *script) Run(_ context.Context, argv []string) ([]byte, error) {
 	s.argv = append(s.argv, append([]string(nil), argv...))
 	name, dir := archiveOf(argv)
 	if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	n := s.bytes[name]
 	if n == 0 {
 		n = 100
 	}
 	body := []byte(`{"sizes":{"uncompressed_bytes":` + strconv.FormatInt(n, 10) + `}}`)
-	return os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644)
+	return body, os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644)
 }
 
 func archiveOf(argv []string) (name, dir string) {

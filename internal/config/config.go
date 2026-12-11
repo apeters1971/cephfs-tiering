@@ -13,15 +13,17 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"cephfs-tiering/internal/archive"
+	"cephfs-tiering/internal/backup"
 	"cephfs-tiering/internal/policy"
 )
 
 // BackupConfig runs hpack once per directory at Level under the mount.
-// SquashFS images stay in ArchiveDir. ZIP volumes go to ZipPrefix on CTA.
-// Incrementals reference the current full in ArchiveDir, so any gateway
-// that can read that directory can run the next one. FullRatio is the
-// fraction of that full's uncompressed bytes above which hmerge builds a
-// new full. 0.5 means half.
+// SquashFS images stay in ArchiveDir, which is a local directory or a
+// root:// or s3:// prefix. A URI is passed to hpack and hmerge with --remote.
+// ZIP volumes go to ZipPrefix on CTA. Incrementals reference the current
+// full in ArchiveDir, so any gateway that can read that location can run
+// the next one. FullRatio is the fraction of that full's uncompressed bytes
+// above which hmerge builds a new full. 0.5 means half.
 type BackupConfig struct {
 	Enabled    bool     `yaml:"enabled"`
 	Level      int      `yaml:"level"`
@@ -686,11 +688,17 @@ func (c Config) Scratch(vol string) (temp, hold string) {
 	return filepath.Join(vol, ".tiering", "tmp"), filepath.Join(vol, ".tiering", "hold")
 }
 
-// archiveDir accepts a path outside every CephFS. A directory on a mount
-// is accepted when it already contains .nobackup, which tells hpack to
-// skip it. The mount itself is not a backup directory.
+// archiveDir accepts a path outside every CephFS, or a root:// or s3://
+// prefix. A directory on a mount is accepted when it already contains
+// .nobackup, which tells hpack to skip it. The mount itself is not a
+// backup directory. A remote prefix is not cleaned: filepath.Clean would
+// collapse the double slash in root://.
 func (c Config) archiveDir() error {
-	dir := filepath.Clean(c.Backup.ArchiveDir)
+	dir := strings.TrimSpace(c.Backup.ArchiveDir)
+	if backup.Remote(dir) {
+		return nil
+	}
+	dir = filepath.Clean(dir)
 	if dir == "" || dir == "." {
 		return fmt.Errorf("backup.archive_dir must be outside the mount, or a directory on the mount that contains .nobackup")
 	}

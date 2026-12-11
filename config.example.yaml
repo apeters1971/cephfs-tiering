@@ -121,8 +121,10 @@ archive:
 # One hpack archive per directory at this depth under the mount.
 # Level 2 is /cern/home/<letter>/<user>.
 # The SquashFS image stays in archive_dir. ZIP volumes go to CTA.
+# archive_dir is a local directory, or a root:// or s3:// prefix.
+# A URI is the hpack archive prefix and adds --remote. zip_prefix stays separate.
 # Any live gateway may run the next pass, so archive_dir must be the same
-# path on every gateway.
+# location on every gateway.
 # archive_dir may be on a CephFS mount when that directory already contains
 # an empty .nobackup file. hpack then skips it, and so does this process.
 backup:

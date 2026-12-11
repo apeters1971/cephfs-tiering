@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,6 +69,116 @@ func TestBackupFullThenMergeWhenTheIncrementalIsLarge(t *testing.T) {
 	}
 	if got.Owner != "gw-1" || !strings.HasPrefix(got.Base, "merge-") || got.PendingMerge {
 		t.Fatalf("state %+v", got)
+	}
+}
+
+func TestRemoteArchiveDirPassesRemote(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: "root://eos.example.org//eos/meta",
+			ZipPrefix:  "s3://bulk-bucket/hpack", MinSize: 32,
+		},
+	}
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	run := &remoteHpack{body: []byte(`{"sizes":{"uncompressed_bytes":40,"compressed_bytes":10}}`)}
+	ag.backupRun = run
+
+	ag.backupPass(context.Background())
+	if len(run.argv) != 1 {
+		t.Fatalf("argv %v", run.argv)
+	}
+	argv := run.argv[0]
+	if argv[2] != "root://eos.example.org//eos/meta/a/alice" || !hasArg(argv, "--remote") || !hasArg(argv, "--zip-prefix=s3://bulk-bucket/hpack/a/alice") {
+		t.Fatalf("full argv %v", argv)
+	}
+	raw, _, err := st.Get(context.Background(), backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeBackup(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BaseBytes != 40 || got.BaseCompressed != 10 {
+		t.Fatalf("state %+v", got)
+	}
+}
+
+func TestRunningBackupPublishesProgress(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	dir := t.TempDir()
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: dir, ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	kv := memstore.New()
+	ag := New(cfg, kv, fs, nil, nil, nil)
+	ag.backupTick = 15 * time.Millisecond
+	release := make(chan struct{})
+	run := &holdHpack{
+		release: release, started: make(chan struct{}),
+		line: "Squashfs: 12.5% 100/800 files",
+	}
+	ag.backupRun = run
+
+	done := make(chan struct{})
+	go func() {
+		ag.backupPass(context.Background())
+		close(done)
+	}()
+	select {
+	case <-run.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backup did not start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var got backup.State
+	for time.Now().Before(deadline) {
+		raw, _, err := kv.Get(context.Background(), backup.Key("a/alice"))
+		if err == nil {
+			got, _ = decodeBackup(raw)
+			if got.Progress == run.line && got.Started > 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got.Progress != run.line || got.Started == 0 {
+		t.Fatalf("state %+v", got)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backup did not finish")
+	}
+	raw, _, err := kv.Get(context.Background(), backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = decodeBackup(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Progress != "" || got.Started != 0 || got.BusyUntil != 0 || !strings.HasPrefix(got.Base, "full-") {
+		t.Fatalf("finished state %+v", got)
 	}
 }
 
@@ -396,41 +507,90 @@ func (n *noteSink) NoteBackup(kind string, _ int64) {
 
 type failHpack struct{}
 
-func (failHpack) Run(context.Context, []string) error {
-	return errors.New("Failed to open ZIP volume for writing")
+func (failHpack) Run(context.Context, []string) ([]byte, error) {
+	return nil, errors.New("Failed to open ZIP volume for writing")
 }
 
 type partialHpack struct{}
 
-func (partialHpack) Run(_ context.Context, argv []string) error {
+func (partialHpack) Run(_ context.Context, argv []string) ([]byte, error) {
 	if len(argv) < 4 {
-		return errors.New("argv")
+		return nil, errors.New("argv")
 	}
 	if err := os.MkdirAll(filepath.Join(argv[2], argv[3]), 0o755); err != nil {
-		return err
+		return nil, err
 	}
-	return errors.New("Failed to open ZIP volume for writing")
+	return nil, errors.New("Failed to open ZIP volume for writing")
+}
+
+type holdHpack struct {
+	release chan struct{}
+	started chan struct{}
+	line    string
+	once    sync.Once
+}
+
+func (h *holdHpack) Run(ctx context.Context, argv []string) ([]byte, error) {
+	return h.RunWatch(ctx, argv, nil)
+}
+
+func (h *holdHpack) RunWatch(ctx context.Context, argv []string, report func(string)) ([]byte, error) {
+	if report != nil {
+		report(h.line)
+	}
+	h.once.Do(func() {
+		if h.started != nil {
+			close(h.started)
+		}
+	})
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if len(argv) < 4 {
+		return nil, errors.New("argv")
+	}
+	name, dir := argv[3], argv[2]
+	if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+		return nil, err
+	}
+	body := []byte(`{"sizes":{"uncompressed_bytes":40,"compressed_bytes":10}}`)
+	if err := os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+type remoteHpack struct {
+	argv [][]string
+	body []byte
+}
+
+func (f *remoteHpack) Run(_ context.Context, argv []string) ([]byte, error) {
+	f.argv = append(f.argv, append([]string(nil), argv...))
+	return f.body, nil
 }
 
 type fakeHpack struct {
 	argv [][]string
 }
 
-func (f *fakeHpack) Run(_ context.Context, argv []string) error {
+func (f *fakeHpack) Run(_ context.Context, argv []string) ([]byte, error) {
 	f.argv = append(f.argv, append([]string(nil), argv...))
 	name, dir := argv[3], argv[2]
 	if argv[0] == "hmerge" {
 		name, dir = argv[6], argv[5]
 	}
 	if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	n := int64(100)
 	if strings.HasPrefix(name, "incr") {
 		n = 80
 	}
 	body := []byte(`{"sizes":{"uncompressed_bytes":` + strconv.FormatInt(n, 10) + `}}`)
-	return os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644)
+	return body, os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644)
 }
 
 func hasArg(argv []string, want string) bool {

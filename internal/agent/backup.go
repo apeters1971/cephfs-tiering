@@ -100,24 +100,30 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 	if run == nil {
 		run = backup.Command{}
 	}
+	prefix := backup.TreePrefix(a.cfg.Backup.ArchiveDir, rel)
 	req := backup.Request{
 		Bin: a.cfg.Backup.Bin, MergeBin: a.cfg.Backup.MergeBin,
-		Source: tree, Prefix: filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel)),
+		Source: tree, Prefix: prefix,
 		Zip: backup.TreeZip(a.cfg.Backup.ZipPrefix, rel), MinSize: a.cfg.Backup.MinSize,
 		VolumeSize: volumeSize(a.cfg.Backup.VolumeSize),
 		Ratio:      a.cfg.Backup.FullRatio, Now: time.Now(), Token: a.cfg.Backup.Token,
+		Remote: backup.Remote(prefix),
 	}
 	interval := a.cfg.Backup.Interval.D()
 	if interval <= 0 {
 		interval = 24 * time.Hour
 	}
 	var mu sync.Mutex
+	var status statusLine
 	refreshCtx, stopRefresh := context.WithCancel(ctx)
 	defer stopRefresh()
-	go a.keepBackup(refreshCtx, &mu, key, &st, &rev)
+	go a.keepBackup(refreshCtx, &mu, key, &st, &rev, &status)
+	req.OnProgress = status.set
 
 	for {
+		status.set("starting")
 		mu.Lock()
+		st.Progress = "starting"
 		pending := st.PendingMerge
 		before := st.Base
 		snapshot := st
@@ -125,7 +131,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		var drop []string
 		snapshot, drop, err = backup.Execute(ctx, run, snapshot, req)
 		if err != nil {
-			a.log.Error("backup", "path", rel, "err", err)
+			a.log.Error("backup", "path", rel, "err", err, "status", status.get())
 			if ctx.Err() == nil {
 				a.noteBackup("failed", 0)
 			}
@@ -133,6 +139,8 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			mu.Lock()
 			kept := st
 			st.BusyUntil = 0
+			st.Started = 0
+			st.Progress = ""
 			st.NextRun = time.Now().Add(backupRetry).UnixNano()
 			err = a.putTree(ctx, key, st, &rev)
 			mu.Unlock()
@@ -162,6 +170,8 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			st.TreeBytes = n
 		}
 		st.BusyUntil = 0
+		st.Started = 0
+		st.Progress = ""
 		st.NextRun = time.Now().Add(interval).UnixNano()
 		err = a.putTree(ctx, key, st, &rev)
 		mu.Unlock()
@@ -170,7 +180,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			return
 		}
 		for _, name := range drop {
-			if unsafeArchive(name) {
+			if unsafeArchive(name) || backup.Remote(req.Prefix) {
 				continue
 			}
 			if err := os.RemoveAll(filepath.Join(req.Prefix, name)); err != nil {
@@ -219,7 +229,7 @@ func (a *Agent) measureTree(st *backup.State, tree, rel string) bool {
 		st.TreeBytes = n
 		changed = true
 	}
-	prefix := filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel))
+	prefix := backup.TreePrefix(a.cfg.Backup.ArchiveDir, rel)
 	if fillCompressed(prefix, st.Base, &st.BaseCompressed) {
 		changed = true
 	}
@@ -230,7 +240,7 @@ func (a *Agent) measureTree(st *backup.State, tree, rel string) bool {
 }
 
 func fillCompressed(prefix, name string, dest *int64) bool {
-	if name == "" || *dest != 0 {
+	if name == "" || *dest != 0 || backup.Remote(prefix) {
 		return false
 	}
 	sz, err := backup.ArchiveSizes(filepath.Join(prefix, name, "archive.json"))
@@ -249,7 +259,10 @@ func backupRecorded(sz backup.Sizes) int64 {
 }
 
 func (a *Agent) removeInterrupted(rel string, st backup.State) {
-	prefix := filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel))
+	prefix := backup.TreePrefix(a.cfg.Backup.ArchiveDir, rel)
+	if backup.Remote(prefix) {
+		return
+	}
 	names, err := backup.Interrupted(prefix, st.Base, st.Incr)
 	if err != nil {
 		a.log.Warn("backup cleanup", "path", rel, "err", err)
@@ -279,8 +292,12 @@ func unsafeArchive(name string) bool {
 	return false
 }
 
-func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64) {
-	tick := time.NewTicker(30 * time.Second)
+func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64, status *statusLine) {
+	every := a.backupTick
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -292,14 +309,47 @@ func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *
 				mu.Unlock()
 				return
 			}
+			line := status.get()
+			if line != "" {
+				st.Progress = line
+			}
 			st.BusyUntil = time.Now().Add(2 * time.Minute).UnixNano()
+			show := st.Progress
+			if show == "" {
+				show = "running"
+			}
+			elapsed := ""
+			if st.Started > 0 {
+				elapsed = time.Since(time.Unix(0, st.Started)).Round(time.Second).String()
+			}
 			err := a.putTree(ctx, key, *st, rev)
+			path := st.Path
 			mu.Unlock()
+			a.log.Info("backup progress", "path", path, "status", show, "elapsed", elapsed)
 			if err != nil && ctx.Err() == nil {
-				a.log.Warn("backup lease", "err", err)
+				a.log.Warn("backup lease", "path", path, "err", err)
 			}
 		}
 	}
+}
+
+// statusLine is the latest hpack or hmerge line. The process can replace it
+// many times a second; the lease loop publishes it.
+type statusLine struct {
+	mu sync.Mutex
+	s  string
+}
+
+func (s *statusLine) set(line string) {
+	s.mu.Lock()
+	s.s = line
+	s.mu.Unlock()
+}
+
+func (s *statusLine) get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.s
 }
 
 func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.State, uint64, bool) {
@@ -339,6 +389,8 @@ func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.St
 	}
 	st.Owner = a.id
 	st.Path = tree
+	st.Started = now.UnixNano()
+	st.Progress = "starting"
 	st.BusyUntil = now.Add(2 * time.Minute).UnixNano()
 	if err := a.putTreeNew(ctx, key, st, &rev); err != nil {
 		return backup.State{}, 0, false

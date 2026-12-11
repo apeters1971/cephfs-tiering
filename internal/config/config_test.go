@@ -188,6 +188,25 @@ func TestArchiveDirOnTheMountNeedsNoBackup(t *testing.T) {
 	}
 }
 
+func TestRemoteArchiveDirNeedsNoLocalDirectory(t *testing.T) {
+	cfg := Config{
+		NodeID: "gw-1", Mount: t.TempDir(), ColdPool: "cold",
+		Backup: BackupConfig{
+			Enabled: true, Level: 2, Interval: Duration(1),
+			FullRatio: 0.5, MaxTasks: 1, MinSize: 1,
+			ArchiveDir: "root://eos.example.org//eos/meta/",
+			ZipPrefix:  "s3://bulk-bucket/hpack/",
+		},
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Backup.ArchiveDir != "root://eos.example.org//eos/meta/" {
+		t.Fatal(cfg.Backup.ArchiveDir)
+	}
+}
+
 func unmarshalConfig(t *testing.T, y string) Config {
 	t.Helper()
 	var cfg Config

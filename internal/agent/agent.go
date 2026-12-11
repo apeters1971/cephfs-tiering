@@ -61,11 +61,14 @@ type Agent struct {
 	archiveActive atomic.Int32
 	backupRun     backup.Runner
 	backupBusy    atomic.Bool
-	activity      Activity
-	tape          archive.Client
-	wg            sync.WaitGroup
-	lastBps       int64
-	lastFps       int64
+	// backupTick is how often a running backup publishes its status.
+	// Zero means 30 seconds.
+	backupTick time.Duration
+	activity   Activity
+	tape       archive.Client
+	wg         sync.WaitGroup
+	lastBps    int64
+	lastFps    int64
 
 	table []volume.Entry
 	devs  map[int]uint64
@@ -1590,7 +1593,11 @@ func (a *Agent) onVolume(path string) (placed, vol string, ok bool) {
 // CephFS stay out of the migration walk. The directory's .nobackup file
 // keeps hpack from archiving them again.
 func (a *Agent) inArchive(path string) bool {
-	dir := filepath.Clean(a.cfg.Backup.ArchiveDir)
+	dir := a.cfg.Backup.ArchiveDir
+	if backup.Remote(dir) {
+		return false
+	}
+	dir = filepath.Clean(dir)
 	if dir == "" || dir == "." || !a.archiveOnVolume(dir) {
 		return false
 	}
