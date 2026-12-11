@@ -17,10 +17,11 @@ import (
 )
 
 // BackupConfig runs hpack once per directory at Level under the mount.
-// SquashFS images stay in ArchiveDir on the gateway. ZIP volumes go to
-// ZipPrefix on CTA. Incrementals reference the current full. FullRatio is
-// the fraction of that full's uncompressed bytes above which hmerge builds
-// a new full. 0.5 means half.
+// SquashFS images stay in ArchiveDir. ZIP volumes go to ZipPrefix on CTA.
+// Incrementals reference the current full in ArchiveDir, so any gateway
+// that can read that directory can run the next one. FullRatio is the
+// fraction of that full's uncompressed bytes above which hmerge builds a
+// new full. 0.5 means half.
 type BackupConfig struct {
 	Enabled    bool     `yaml:"enabled"`
 	Level      int      `yaml:"level"`

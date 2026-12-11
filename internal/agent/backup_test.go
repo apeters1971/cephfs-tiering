@@ -142,6 +142,52 @@ func TestBackupPauseDoesNotStartATree(t *testing.T) {
 	}
 }
 
+func TestBackupContinuesAnImageWrittenByAnotherGateway(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Nanosecond),
+			FullRatio: 1, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: t.TempDir(), ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	st := memstore.New()
+	prev := backup.State{
+		Path: "/mnt/a/alice", Owner: "gw-2",
+		Base: "full-2000-01-01_00-00-00", BaseBytes: 100,
+	}
+	raw, err := encodeBackup(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), backup.Key("a/alice"), raw); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	run := &fakeHpack{}
+	ag.backupRun = run
+	ag.backupPass(context.Background())
+	if len(run.argv) != 1 || !hasArg(run.argv[0], "--ref") || !hasArg(run.argv[0], prev.Base) {
+		t.Fatalf("incremental argv %v", run.argv)
+	}
+	gotRaw, _, err := st.Get(context.Background(), backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeBackup(gotRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Base != prev.Base || !strings.HasPrefix(got.Incr, "incr-") || got.Owner != "gw-1" {
+		t.Fatalf("state %+v", got)
+	}
+}
+
 func TestBackupFailureIsCounted(t *testing.T) {
 	fs := fsys.NewMem()
 	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {

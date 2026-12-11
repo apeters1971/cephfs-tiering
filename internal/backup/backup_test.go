@@ -62,25 +62,18 @@ func TestTreesSkipADirectoryMarkedNoBackup(t *testing.T) {
 	}
 }
 
-func TestAssigneeStaysWithTheLiveOwner(t *testing.T) {
+func TestAssigneeFollowsTheLiveSet(t *testing.T) {
 	live := []string{"gw-2", "gw-1"}
 	rel := "cern/home/a/alice"
-	first := Assignee(rel, live, "")
+	first := Assignee(rel, live)
 	if first != "gw-1" && first != "gw-2" {
 		t.Fatal(first)
 	}
-	if Assignee(rel, live, first) != first {
-		t.Fatal("sticky owner moved")
-	}
-	other := "gw-1"
-	if first == "gw-1" {
-		other = "gw-2"
-	}
-	if Assignee(rel, []string{other}, first) != other {
-		t.Fatal("dead owner should release the tree")
-	}
-	if Assignee(rel, live, "") != first {
+	if Assignee(rel, live) != first {
 		t.Fatal("hash is not stable")
+	}
+	if Assignee(rel, []string{"gw-9", "gw-1", "gw-2"}) == "" {
+		t.Fatal("a larger live set still has an assignee")
 	}
 }
 

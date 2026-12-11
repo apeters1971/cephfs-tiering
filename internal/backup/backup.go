@@ -1,8 +1,9 @@
 // Package backup schedules one HPACK archive per directory at a configured
-// depth. The SquashFS image stays on local disk. ZIP volumes go to CTA
+// depth. The SquashFS image stays in archive_dir. ZIP volumes go to CTA
 // through an XRootD prefix. Incrementals always reference the current full
-// archive. When an incremental's uncompressed bytes exceed the configured
-// fraction of that full, hmerge replaces it with a new full.
+// archive in archive_dir, so a later run can continue on any gateway that
+// can read that directory. When an incremental's uncompressed bytes exceed
+// the configured fraction of that full, hmerge replaces it with a new full.
 package backup
 
 import (
@@ -23,8 +24,9 @@ import (
 	"cephfs-tiering/internal/fsys"
 )
 
-// State is the KV record for one backup tree. The owner is sticky while that
-// gateway is live, because the SquashFS image is on its local disk.
+// State is the KV record for one backup tree. Owner is the gateway that last
+// claimed it. The next run is hashed across the gateways that are live, and
+// the previous full and incremental stay in archive_dir.
 type State struct {
 	Path         string `json:"path"`
 	Owner        string `json:"owner"`
@@ -97,16 +99,12 @@ func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 	return out, nil
 }
 
-// Assignee is the gateway that should run this tree. A live sticky owner
-// keeps it. Otherwise the relative path is hashed across the sorted live ids.
-func Assignee(rel string, live []string, sticky string) string {
+// Assignee is the gateway that should run this tree on this pass. The
+// relative path is hashed across the sorted live ids. The choice is made
+// again from whoever is live, because the SquashFS image stays in archive_dir.
+func Assignee(rel string, live []string) string {
 	ids := append([]string(nil), live...)
 	sort.Strings(ids)
-	for _, id := range ids {
-		if id == sticky {
-			return sticky
-		}
-	}
 	if len(ids) == 0 {
 		return ""
 	}

@@ -16,7 +16,7 @@ import (
 const backupRetry = 15 * time.Minute
 
 func (a *Agent) backupLoop(ctx context.Context) {
-	// Membership has to exist before a tree can be pinned to a live gateway.
+	// Membership has to exist before a tree can be hashed across the live gateways.
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
 	tick := time.NewTicker(time.Minute)
@@ -232,12 +232,8 @@ func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.St
 	if len(live) == 0 {
 		live = []string{a.id}
 	}
-	if backup.Assignee(rel, live, st.Owner) != a.id {
+	if backup.Assignee(rel, live) != a.id {
 		return backup.State{}, 0, false
-	}
-	if st.Owner != "" && st.Owner != a.id {
-		// The SquashFS image lives on the previous gateway's disk.
-		st = backup.State{Path: tree}
 	}
 	now := time.Now()
 	if st.BusyUntil > now.UnixNano() {
