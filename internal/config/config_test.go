@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -141,6 +143,40 @@ func TestOneFilesystemKeepsConfiguredPools(t *testing.T) {
 	cfg.ColdPool = "none"
 	if _, warm := cfg.Pools("/mnt"); warm != "" {
 		t.Fatalf("warm %q", warm)
+	}
+}
+
+func TestArchiveDirOnTheMountNeedsNoBackup(t *testing.T) {
+	root := t.TempDir()
+	mount := filepath.Join(root, "home")
+	images := filepath.Join(mount, "images")
+	if err := os.MkdirAll(images, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		NodeID: "gw-1", Mount: mount, ColdPool: "cold",
+		Backup: BackupConfig{
+			Enabled: true, Level: 2, Interval: Duration(1),
+			FullRatio: 0.5, MaxTasks: 1, MinSize: 1,
+			ArchiveDir: images, ZipPrefix: "root://eos:1094//tape",
+		},
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("a directory on the mount without .nobackup was accepted")
+	}
+	if err := os.WriteFile(filepath.Join(images, ".nobackup"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backup.ArchiveDir = mount
+	if err := os.WriteFile(filepath.Join(mount, ".nobackup"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("the mount itself was accepted as the image directory")
 	}
 }
 

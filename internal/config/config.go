@@ -581,8 +581,8 @@ func (c Config) Validate() error {
 		if c.Backup.MinSize < 0 {
 			return fmt.Errorf("backup.min_size must be >= 0")
 		}
-		if c.Backup.ArchiveDir == "" || !c.outsideVolumes(c.Backup.ArchiveDir) {
-			return fmt.Errorf("backup.archive_dir must be a local directory outside the mount")
+		if err := c.archiveDir(); err != nil {
+			return err
 		}
 		if !strings.Contains(c.Backup.ZipPrefix, "://") {
 			return fmt.Errorf("backup.zip_prefix must be an XRootD URL")
@@ -675,6 +675,38 @@ func (c Config) Scratch(vol string) (temp, hold string) {
 		return c.TempDir, c.HoldDir
 	}
 	return filepath.Join(vol, ".tiering", "tmp"), filepath.Join(vol, ".tiering", "hold")
+}
+
+// archiveDir accepts a path outside every CephFS. A directory on a mount
+// is accepted when it already contains .nobackup, which tells hpack to
+// skip it. The mount itself is not a backup directory.
+func (c Config) archiveDir() error {
+	dir := filepath.Clean(c.Backup.ArchiveDir)
+	if dir == "" || dir == "." {
+		return fmt.Errorf("backup.archive_dir must be outside the mount, or a directory on the mount that contains .nobackup")
+	}
+	if !c.outsideVolumes(dir) {
+		if c.volumeRoot(dir) {
+			return fmt.Errorf("backup.archive_dir must be a directory on the mount, not the mount itself")
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".nobackup")); err != nil {
+			return fmt.Errorf("backup.archive_dir on the mount must contain a .nobackup file")
+		}
+	}
+	return nil
+}
+
+func (c Config) volumeRoot(path string) bool {
+	path = filepath.Clean(path)
+	if c.Mount != "" && filepath.Clean(c.Mount) == path {
+		return true
+	}
+	for _, m := range c.Mounts {
+		if filepath.Clean(m.Path) == path {
+			return true
+		}
+	}
+	return false
 }
 
 func (c Config) outsideVolumes(path string) bool {

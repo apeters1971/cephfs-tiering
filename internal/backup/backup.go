@@ -45,7 +45,8 @@ func Key(rel string) string {
 
 // Trees lists directories exactly level components below mount.
 // A level of 4 on a mount that holds cern/home/a/<user> is one tree per user.
-// <mount>/.tiering is skipped.
+// <mount>/.tiering is skipped, and so is any directory that contains
+// .nobackup. HPACK skips that directory too.
 func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 	if level < 1 {
 		return nil, fmt.Errorf("backup level %d is below 1", level)
@@ -64,7 +65,7 @@ func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			if name == ".tiering" {
+			if name == ".tiering" || name == ".nobackup" {
 				continue
 			}
 			next := filepath.Join(dir, name)
@@ -77,6 +78,11 @@ func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 			}
 			if !info.Mode.IsDir() {
 				continue
+			}
+			if _, err := fs.Stat(filepath.Join(next, ".nobackup")); err == nil {
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 			if err := walk(next, depth+1); err != nil {
 				return err

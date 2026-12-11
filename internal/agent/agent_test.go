@@ -253,6 +253,23 @@ func TestScanQueuesTapeAndRecall(t *testing.T) {
 	}
 }
 
+func TestObserveSkipsTheBackupDirectory(t *testing.T) {
+	fs := fsys.NewMem()
+	cfg := config.Config{
+		NodeID: "gw1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{ArchiveDir: "/mnt/images"},
+		Policy: config.PolicyConfig{Realtime: config.RealtimePolicy{MinBytes: 1}},
+	}
+	ag := New(cfg, memstore.New(), fs, nil, nil, nil)
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/images/full.img", Dev: 1, Inode: 1, Size: 100})
+	ag.observe(context.Background(), probe.Candidate{Path: "/mnt/ok.dat", Dev: 1, Inode: 2, Size: 100})
+	keys := ag.takePending(10)
+	if len(keys) != 1 || keys[0] != record.FileKey(0, 2) {
+		t.Fatalf("keys %#v", keys)
+	}
+}
+
 func TestObserveHonorsSubtree(t *testing.T) {
 	fs := fsys.NewMem()
 	cfg := config.Config{

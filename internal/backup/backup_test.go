@@ -44,6 +44,24 @@ func TestTreesStopAtTheUsernameLevel(t *testing.T) {
 	}
 }
 
+func TestTreesSkipADirectoryMarkedNoBackup(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{
+		"/mnt", "/mnt/a", "/mnt/a/alice", "/mnt/a/images", "/mnt/b",
+	} {
+		fs.Mkdir(dir)
+	}
+	fs.Seed("/mnt/a/images/.nobackup", 1, 1, nil)
+	fs.Seed("/mnt/a/alice/file", 1, 2, []byte("x"))
+	got, err := Trees(fs, "/mnt", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "/mnt/a/alice" {
+		t.Fatalf("trees %v", got)
+	}
+}
+
 func TestAssigneeStaysWithTheLiveOwner(t *testing.T) {
 	live := []string{"gw-2", "gw-1"}
 	rel := "cern/home/a/alice"

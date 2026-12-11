@@ -860,7 +860,9 @@ func (a *Agent) scanMount(ctx context.Context, vol string) (int, error) {
 		stamp += a.cfg.ArchiveRule().Stamp()
 	}
 	err := scan.Walk(ctx, a.fs, a.store, vol, stamp,
-		func(path string) bool { return under(tiering, path) },
+		func(path string) bool {
+			return under(tiering, path) || a.inArchive(path)
+		},
 		func(path string, info fsys.Info) bool {
 			if reconcile || a.cfg.Policy.Archive.Enabled || a.cfg.Archive.Endpoint != "" {
 				return true
@@ -1578,10 +1580,40 @@ func (a *Agent) onVolume(path string) (placed, vol string, ok bool) {
 		return "", "", false
 	}
 	vol, ok = a.volumeOf(placed)
-	if !ok || under(filepath.Join(vol, ".tiering"), placed) {
+	if !ok || under(filepath.Join(vol, ".tiering"), placed) || a.inArchive(path) || a.inArchive(placed) {
 		return "", "", false
 	}
 	return placed, vol, true
+}
+
+// inArchive reports a path inside backup.archive_dir. Images stored on a
+// CephFS stay out of the migration walk. The directory's .nobackup file
+// keeps hpack from archiving them again.
+func (a *Agent) inArchive(path string) bool {
+	dir := filepath.Clean(a.cfg.Backup.ArchiveDir)
+	if dir == "" || dir == "." || !a.archiveOnVolume(dir) {
+		return false
+	}
+	if under(dir, path) {
+		return true
+	}
+	placed, err := a.place(dir)
+	if err != nil || placed == dir {
+		return false
+	}
+	return under(placed, path)
+}
+
+func (a *Agent) archiveOnVolume(dir string) bool {
+	if a.cfg.Mount != "" && under(a.cfg.Mount, dir) {
+		return true
+	}
+	for _, m := range a.cfg.CephMounts() {
+		if under(m, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func under(root, path string) bool {
