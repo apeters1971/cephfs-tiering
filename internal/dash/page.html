@@ -901,6 +901,11 @@
           <div class="kpi-val" id="incr-bytes">–</div>
           <div class="kpi-sub" id="incr-n">uncompressed, kept beside the full</div>
         </div>
+        <div class="kpi">
+          <div class="kpi-label">Files</div>
+          <div class="kpi-val" id="bk-files">–</div>
+          <div class="kpi-sub" id="bk-files-s">SquashFS and ZIP</div>
+        </div>
       </div>
 
       <div class="panel">
@@ -1776,6 +1781,13 @@ async function tick() {
     document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " uncompressed ZIP payloads";
     document.getElementById("incr-bytes").textContent = bytes(s.backup.incremental_bytes);
     document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " uncompressed";
+    const squashN = s.backup.squash_files || 0;
+    const zipN = s.backup.zip_files || 0;
+    const fileN = s.backup.files || (squashN + zipN);
+    document.getElementById("bk-files").textContent = fmt.format(fileN);
+    document.getElementById("bk-files-s").textContent = (squashN || zipN)
+      ? `${fmt.format(squashN)} SquashFS · ${fmt.format(zipN)} ZIP`
+      : "inlined and truncated";
     const tabBk = document.getElementById("tab-bk");
     tabBk.style.display = s.backup.running > 0 ? "" : "none";
     tabBk.textContent = fmt.format(s.backup.running);

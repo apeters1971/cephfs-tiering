@@ -230,7 +230,7 @@ func treeBytes(fs fsys.Ops, path string) (int64, error) {
 
 // measureTree records the live Ceph tree size and, for an archive written
 // before compressed bytes were stored, reads them from archive.json.
-func (a *Agent) measureTree(st *backup.State, tree, rel string) bool {
+func (a *Agent) measureTree(ctx context.Context, st *backup.State, tree, rel string) bool {
 	changed := false
 	if n, err := treeBytes(a.fs, tree); err == nil && n != st.TreeBytes {
 		st.TreeBytes = n
@@ -243,7 +243,39 @@ func (a *Agent) measureTree(st *backup.State, tree, rel string) bool {
 	if fillCompressed(prefix, st.Incr, &st.IncrCompressed) {
 		changed = true
 	}
+	if a.fillFiles(ctx, prefix, st.Base, &st.BaseFiles, &st.BaseSquash, &st.BaseZipFiles) {
+		changed = true
+	}
+	if a.fillFiles(ctx, prefix, st.Incr, &st.IncrFiles, &st.IncrSquash, &st.IncrZipFiles) {
+		changed = true
+	}
 	return changed
+}
+
+func (a *Agent) fillFiles(ctx context.Context, prefix, name string, files, squash, zip *int64) bool {
+	if name == "" || *files != 0 || *squash != 0 || *zip != 0 {
+		return false
+	}
+	sz, err := a.accounting(ctx, prefix, name)
+	if err != nil {
+		return false
+	}
+	*files, *squash, *zip = backup.StoreCounts(sz)
+	return true
+}
+
+func (a *Agent) accounting(ctx context.Context, prefix, name string) (backup.Sizes, error) {
+	if strings.HasPrefix(prefix, "root://") {
+		b, err := a.xrdfs.Cat(ctx, backup.JoinRoot(backup.JoinRoot(prefix, name), "archive.json"))
+		if err != nil {
+			return backup.Sizes{}, err
+		}
+		return backup.Accounting(b)
+	}
+	if backup.Remote(prefix) {
+		return backup.Sizes{}, os.ErrNotExist
+	}
+	return backup.ArchiveSizes(filepath.Join(prefix, name, "archive.json"))
 }
 
 func fillCompressed(prefix, name string, dest *int64) bool {
@@ -513,7 +545,7 @@ func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.St
 	// The lease has expired, so no gateway is writing this tree. A failed or
 	// killed hpack leaves its directory next to the images the record names.
 	a.removeInterrupted(ctx, rel, st)
-	changed := a.measureTree(&st, tree, rel)
+	changed := a.measureTree(ctx, &st, tree, rel)
 	if !backup.Due(st, now) {
 		if changed {
 			if err := a.putTree(ctx, key, st, &rev); err != nil && !errors.Is(err, store.ErrNotFound) {

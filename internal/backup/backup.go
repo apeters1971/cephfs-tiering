@@ -45,7 +45,17 @@ type State struct {
 	IncrBytes      int64  `json:"incr_bytes,omitempty"`
 	IncrCompressed int64  `json:"incr_compressed,omitempty"`
 	// TreeBytes is ceph.dir.rbytes of the source directory.
-	TreeBytes    int64 `json:"tree_bytes,omitempty"`
+	TreeBytes int64 `json:"tree_bytes,omitempty"`
+	// File counts from archive.json. Files is total_regular. Squash is
+	// files.inlined (stored in the SquashFS image). ZipFiles is
+	// files.truncated (payload copied into ZIP). -1 means the field was
+	// absent. The incremental fields describe the current incremental only.
+	BaseFiles    int64 `json:"base_files,omitempty"`
+	BaseSquash   int64 `json:"base_squash,omitempty"`
+	BaseZipFiles int64 `json:"base_zip_files,omitempty"`
+	IncrFiles    int64 `json:"incr_files,omitempty"`
+	IncrSquash   int64 `json:"incr_squash,omitempty"`
+	IncrZipFiles int64 `json:"incr_zip_files,omitempty"`
 	PendingMerge bool  `json:"pending_merge,omitempty"`
 	NextRun      int64 `json:"next_run,omitempty"`
 }
@@ -317,9 +327,13 @@ func full(ctx context.Context, run Runner, st State, req Request) (State, []stri
 	st.Base = name
 	st.BaseBytes = sz.Uncompressed
 	st.BaseCompressed = recordedCompressed(sz)
+	applyBaseFiles(&st, sz)
 	st.Incr = ""
 	st.IncrBytes = 0
 	st.IncrCompressed = 0
+	st.IncrFiles = 0
+	st.IncrSquash = 0
+	st.IncrZipFiles = 0
 	st.PendingMerge = false
 	return st, nil, nil
 }
@@ -338,6 +352,9 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 	st.Incr = name
 	st.IncrBytes = sz.Uncompressed
 	st.IncrCompressed = recordedCompressed(sz)
+	st.IncrFiles = recordedCount(sz.HasFiles, sz.Files)
+	st.IncrSquash = recordedCount(sz.HasSquash, sz.Squash)
+	st.IncrZipFiles = recordedCount(sz.HasZipFiles, sz.ZipFiles)
 	if NeedsMerge(sz.Uncompressed, st.BaseBytes, req.Ratio) {
 		st.PendingMerge = true
 		return st, nil, nil
@@ -368,12 +385,30 @@ func merge(ctx context.Context, run Runner, st State, req Request) (State, []str
 	if !sz.HasCompressed {
 		compressed = positive(st.BaseCompressed) + positive(st.IncrCompressed)
 	}
+	files := recordedCount(sz.HasFiles, sz.Files)
+	squash := recordedCount(sz.HasSquash, sz.Squash)
+	zipFiles := recordedCount(sz.HasZipFiles, sz.ZipFiles)
+	if !sz.HasFiles {
+		files = sumCounts(st.BaseFiles, st.IncrFiles)
+	}
+	if !sz.HasSquash {
+		squash = sumCounts(st.BaseSquash, st.IncrSquash)
+	}
+	if !sz.HasZipFiles {
+		zipFiles = sumCounts(st.BaseZipFiles, st.IncrZipFiles)
+	}
 	st.Base = name
 	st.BaseBytes = uncompressed
 	st.BaseCompressed = compressed
+	st.BaseFiles = files
+	st.BaseSquash = squash
+	st.BaseZipFiles = zipFiles
 	st.Incr = ""
 	st.IncrBytes = 0
 	st.IncrCompressed = 0
+	st.IncrFiles = 0
+	st.IncrSquash = 0
+	st.IncrZipFiles = 0
 	st.PendingMerge = false
 	return st, drop, nil
 }
@@ -432,14 +467,22 @@ func appendAuthz(argv []string, token string) []string {
 	return append(argv, "--authz="+token)
 }
 
-// Sizes is the payload accounting hpack writes into archive.json.
+// Sizes is the accounting hpack writes into archive.json.
 // Uncompressed is the ZIP payload before compression. Compressed is the
-// stored ZIP size. Either field may be absent; hmerge does not write them.
+// stored ZIP size. Files is total_regular. Squash is files.inlined, the
+// files kept in the SquashFS image. ZipFiles is files.truncated, the files
+// whose payload is in the ZIP. hmerge does not write these fields.
 type Sizes struct {
 	Uncompressed    int64
 	Compressed      int64
+	Files           int64
+	Squash          int64
+	ZipFiles        int64
 	HasUncompressed bool
 	HasCompressed   bool
+	HasFiles        bool
+	HasSquash       bool
+	HasZipFiles     bool
 }
 
 // ArchiveSizes reads sizes.uncompressed_bytes and sizes.compressed_bytes.
@@ -461,6 +504,11 @@ func parseSizes(b []byte) (Sizes, error) {
 			Uncompressed *int64 `json:"uncompressed_bytes"`
 			Compressed   *int64 `json:"compressed_bytes"`
 		} `json:"sizes"`
+		Files struct {
+			Total     *int64 `json:"total_regular"`
+			Inlined   *int64 `json:"inlined"`
+			Truncated *int64 `json:"truncated"`
+		} `json:"files"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return Sizes{}, err
@@ -473,6 +521,18 @@ func parseSizes(b []byte) (Sizes, error) {
 	if doc.Sizes.Compressed != nil {
 		sz.Compressed = *doc.Sizes.Compressed
 		sz.HasCompressed = true
+	}
+	if doc.Files.Total != nil {
+		sz.Files = *doc.Files.Total
+		sz.HasFiles = true
+	}
+	if doc.Files.Inlined != nil {
+		sz.Squash = *doc.Files.Inlined
+		sz.HasSquash = true
+	}
+	if doc.Files.Truncated != nil {
+		sz.ZipFiles = *doc.Files.Truncated
+		sz.HasZipFiles = true
 	}
 	return sz, nil
 }
@@ -512,7 +572,7 @@ func sizesFromOutput(out []byte) (Sizes, bool) {
 			continue
 		}
 		sz, err := parseSizes(raw)
-		if err != nil || (!sz.HasUncompressed && !sz.HasCompressed) {
+		if err != nil || (!sz.HasUncompressed && !sz.HasCompressed && !sz.HasFiles && !sz.HasSquash && !sz.HasZipFiles) {
 			continue
 		}
 		return sz, true
@@ -530,6 +590,38 @@ func recordedCompressed(sz Sizes) int64 {
 		return sz.Compressed
 	}
 	return -1
+}
+
+func applyBaseFiles(st *State, sz Sizes) {
+	st.BaseFiles, st.BaseSquash, st.BaseZipFiles = StoreCounts(sz)
+}
+
+// Accounting parses the size and file fields hpack writes into archive.json.
+func Accounting(b []byte) (Sizes, error) {
+	return parseSizes(b)
+}
+
+// StoreCounts returns the recorded file totals. A missing or zero count is -1.
+func StoreCounts(sz Sizes) (files, squash, zip int64) {
+	return recordedCount(sz.HasFiles, sz.Files), recordedCount(sz.HasSquash, sz.Squash), recordedCount(sz.HasZipFiles, sz.ZipFiles)
+}
+
+// recordedCount returns a positive file count, or -1 when archive.json was
+// read and did not name one. Zero would be read again on the next pass.
+func recordedCount(has bool, n int64) int64 {
+	if has && n > 0 {
+		return n
+	}
+	return -1
+}
+
+// sumCounts adds two recorded counts. A non-positive value was absent.
+func sumCounts(a, b int64) int64 {
+	n := positive(a) + positive(b)
+	if n == 0 {
+		return -1
+	}
+	return n
 }
 
 func positive(n int64) int64 {

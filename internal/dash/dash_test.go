@@ -146,7 +146,9 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	started := time.Now().Add(-2 * time.Minute).UnixNano()
 	raw, _ := json.Marshal(backup.State{
 		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000, BaseCompressed: 250,
+		BaseFiles: 10, BaseSquash: 7, BaseZipFiles: 3,
 		Incr: "incr-1", IncrBytes: 400, IncrCompressed: 40, TreeBytes: 5000,
+		IncrFiles: 4, IncrSquash: 1, IncrZipFiles: 3,
 		BusyUntil: time.Now().Add(time.Minute).UnixNano(),
 		Started:   started, Progress: "Squashfs: 12.5% 100/800 files",
 	})
@@ -190,6 +192,9 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	}
 	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 || view.Backup.TreeBytes != 5000 || view.Backup.BackupBytes != 290 {
 		t.Fatalf("backup %+v", view.Backup)
+	}
+	if view.Backup.Files != 14 || view.Backup.SquashFiles != 8 || view.Backup.ZipFiles != 6 {
+		t.Fatalf("files %+v", view.Backup)
 	}
 	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" || view.Backup.Active[0].Progress != "Squashfs: 12.5% 100/800 files" || view.Backup.Active[0].Started != started/int64(time.Second) {
 		t.Fatalf("active %+v", view.Backup.Active)

@@ -109,6 +109,23 @@ func TestArchiveSizesReadsCompressedBytes(t *testing.T) {
 	}
 }
 
+func TestArchiveSizesReadsSquashAndZipFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "archive.json")
+	body := []byte(`{"files":{"total_regular":1200,"inlined":800,"truncated":400},"sizes":{"uncompressed_bytes":10,"compressed_bytes":4}}`)
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ArchiveSizes(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, squash, zip := StoreCounts(got)
+	if files != 1200 || squash != 800 || zip != 400 {
+		t.Fatalf("files %d squash %d zip %d", files, squash, zip)
+	}
+}
+
 func TestAssigneeFollowsTheLiveSet(t *testing.T) {
 	live := []string{"gw-2", "gw-1"}
 	rel := "cern/home/a/alice"

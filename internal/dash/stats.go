@@ -109,6 +109,9 @@ type Backups struct {
 	IncrBytes   int64           `json:"incremental_bytes"`
 	TreeBytes   int64           `json:"tree_bytes"`
 	BackupBytes int64           `json:"backup_bytes"`
+	Files       int64           `json:"files"`
+	SquashFiles int64           `json:"squash_files"`
+	ZipFiles    int64           `json:"zip_files"`
 	Active      []RunningBackup `json:"active"`
 }
 
@@ -298,6 +301,9 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		if st.IncrCompressed > 0 {
 			view.Backup.BackupBytes += st.IncrCompressed
 		}
+		view.Backup.Files += positiveCount(st.BaseFiles) + positiveCount(st.IncrFiles)
+		view.Backup.SquashFiles += positiveCount(st.BaseSquash) + positiveCount(st.IncrSquash)
+		view.Backup.ZipFiles += positiveCount(st.BaseZipFiles) + positiveCount(st.IncrZipFiles)
 		if st.PendingMerge {
 			view.Backup.Merging++
 		}
@@ -352,6 +358,13 @@ func fileItem(rec record.File) FileItem {
 		Attempts: rec.Attempts,
 		Error:    rec.LastError,
 	}
+}
+
+func positiveCount(n int64) int64 {
+	if n > 0 {
+		return n
+	}
+	return 0
 }
 
 func startedSeconds(ns int64) int64 {

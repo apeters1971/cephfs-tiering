@@ -45,6 +45,23 @@ func (x Xrdfs) List(ctx context.Context, rootURL string) ([]string, error) {
 	return parseList(string(out)), nil
 }
 
+// Cat reads one root:// file. Stderr is kept out of the bytes so a JSON
+// document stays parseable.
+func (x Xrdfs) Cat(ctx context.Context, rootURL string) ([]byte, error) {
+	host, p, err := splitRoot(rootURL)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, x.bin(), host, "cat", p)
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("xrdfs cat %s: %w", p, err)
+	}
+	return out, nil
+}
+
 // Stat reads the size and directory flag of one root:// path.
 func (x Xrdfs) Stat(ctx context.Context, rootURL string) (Stat, error) {
 	host, p, err := splitRoot(rootURL)
