@@ -156,6 +156,39 @@ func ArchiveName(kind string, now time.Time) string {
 	return kind + "-" + now.UTC().Format("2006-01-02_15-04-05")
 }
 
+// Interrupted lists archive directories left by a failed or killed hpack or
+// hmerge. base and incr are the names recorded for the current images and are
+// kept. Any other full-, incr-, or merge- directory in dir is unfinished:
+// a completed run is recorded before its directory is kept.
+func Interrupted(dir, base, incr string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || name == base || name == incr || !archiveDir(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func archiveDir(name string) bool {
+	kind, rest, ok := strings.Cut(name, "-")
+	if !ok || (kind != "full" && kind != "incr" && kind != "merge") {
+		return false
+	}
+	t, err := time.Parse("2006-01-02_15-04-05", rest)
+	return err == nil && t.Format("2006-01-02_15-04-05") == rest
+}
+
 // Request is one tree's HPACK invocation.
 type Request struct {
 	Bin      string

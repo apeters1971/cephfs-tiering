@@ -127,10 +127,12 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			}
 			stopRefresh()
 			mu.Lock()
+			kept := st
 			st.BusyUntil = 0
 			st.NextRun = time.Now().Add(backupRetry).UnixNano()
 			err = a.putTree(ctx, key, st, &rev)
 			mu.Unlock()
+			a.removeInterrupted(rel, kept)
 			if err != nil {
 				a.log.Error("backup state", "path", rel, "err", err)
 			}
@@ -178,6 +180,25 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		}
 		a.log.Info("backup", "path", rel, "base", st.Base, "incremental", st.Incr)
 		return
+	}
+}
+
+func (a *Agent) removeInterrupted(rel string, st backup.State) {
+	prefix := filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel))
+	names, err := backup.Interrupted(prefix, st.Base, st.Incr)
+	if err != nil {
+		a.log.Warn("backup cleanup", "path", rel, "err", err)
+		return
+	}
+	for _, name := range names {
+		if unsafeArchive(name) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(prefix, name)); err != nil {
+			a.log.Warn("backup cleanup", "path", rel, "archive", name, "err", err)
+			continue
+		}
+		a.log.Info("backup cleanup", "path", rel, "archive", name)
 	}
 }
 
@@ -239,6 +260,9 @@ func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.St
 	if st.BusyUntil > now.UnixNano() {
 		return backup.State{}, 0, false
 	}
+	// The lease has expired, so no gateway is writing this tree. A failed or
+	// killed hpack leaves its directory next to the images the record names.
+	a.removeInterrupted(rel, st)
 	if !backup.Due(st, now) {
 		return backup.State{}, 0, false
 	}

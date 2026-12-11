@@ -188,6 +188,120 @@ func TestBackupContinuesAnImageWrittenByAnotherGateway(t *testing.T) {
 	}
 }
 
+func TestFailedBackupDirectoryIsRemoved(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	archive := t.TempDir()
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Nanosecond),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: archive, ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	ag := New(cfg, memstore.New(), fs, nil, nil, nil)
+	ag.backupRun = partialHpack{}
+	ag.backupPass(context.Background())
+	leftover, err := os.ReadDir(filepath.Join(archive, "a", "alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftover) != 0 {
+		t.Fatalf("partial archive left behind: %v", leftover)
+	}
+}
+
+func TestRestartRemovesAnInterruptedArchive(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	archive := t.TempDir()
+	prefix := filepath.Join(archive, "a", "alice")
+	for _, name := range []string{"full-2026-12-07_12-00-00", "full-2026-12-08_12-00-00"} {
+		if err := os.MkdirAll(filepath.Join(prefix, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(24 * time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: archive, ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	st := memstore.New()
+	raw, err := encodeBackup(backup.State{
+		Path: "/mnt/a/alice", Owner: "gw-2",
+		Base: "full-2026-12-07_12-00-00", BaseBytes: 100,
+		NextRun: time.Now().Add(time.Hour).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), backup.Key("a/alice"), raw); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	run := &fakeHpack{}
+	ag.backupRun = run
+	ag.backupPass(context.Background())
+	if len(run.argv) != 0 {
+		t.Fatalf("ran %v", run.argv)
+	}
+	if _, err := os.Stat(filepath.Join(prefix, "full-2026-12-08_12-00-00")); !os.IsNotExist(err) {
+		t.Fatalf("interrupted archive still present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(prefix, "full-2026-12-07_12-00-00")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBusyTreeKeepsItsArchive(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	archive := t.TempDir()
+	prefix := filepath.Join(archive, "a", "alice")
+	partial := filepath.Join(prefix, "full-2026-12-08_12-00-00")
+	if err := os.MkdirAll(partial, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Nanosecond),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: archive, ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	st := memstore.New()
+	raw, err := encodeBackup(backup.State{
+		Path: "/mnt/a/alice", Owner: "gw-1",
+		BusyUntil: time.Now().Add(time.Minute).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), backup.Key("a/alice"), raw); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.backupRun = failHpack{}
+	ag.backupPass(context.Background())
+	if _, err := os.Stat(partial); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBackupFailureIsCounted(t *testing.T) {
 	fs := fsys.NewMem()
 	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
@@ -225,6 +339,18 @@ func (n *noteSink) NoteBackup(kind string, _ int64) {
 type failHpack struct{}
 
 func (failHpack) Run(context.Context, []string) error {
+	return errors.New("Failed to open ZIP volume for writing")
+}
+
+type partialHpack struct{}
+
+func (partialHpack) Run(_ context.Context, argv []string) error {
+	if len(argv) < 4 {
+		return errors.New("argv")
+	}
+	if err := os.MkdirAll(filepath.Join(argv[2], argv[3]), 0o755); err != nil {
+		return err
+	}
 	return errors.New("Failed to open ZIP volume for writing")
 }
 

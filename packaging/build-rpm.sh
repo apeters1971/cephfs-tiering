@@ -29,7 +29,7 @@ if [[ -n "${VERSION:-}" ]]; then
 	ver=${VERSION#v}
 	rel=1
 else
-	ver=0.1.20
+	ver=0.1.21
 	rel="0.git${sha}"
 fi
 case "$ver" in

@@ -62,6 +62,36 @@ func TestTreesSkipADirectoryMarkedNoBackup(t *testing.T) {
 	}
 }
 
+func TestInterruptedKeepsTheRecordedImages(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{
+		"full-2026-12-07_12-00-00",
+		"incr-2026-12-07_13-00-00",
+		"full-2026-12-08_12-00-00",
+		"merge-2026-12-08_12-00-01",
+	} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "not-an-archive"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Interrupted(dir, "full-2026-12-07_12-00-00", "incr-2026-12-07_13-00-00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "full-2026-12-08_12-00-00" || got[1] != "merge-2026-12-08_12-00-01" {
+		t.Fatalf("interrupted %v", got)
+	}
+	if _, err := Interrupted(filepath.Join(dir, "missing"), "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAssigneeFollowsTheLiveSet(t *testing.T) {
 	live := []string{"gw-2", "gw-1"}
 	rel := "cern/home/a/alice"
