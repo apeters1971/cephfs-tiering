@@ -168,7 +168,8 @@ func adoptLegacy(c *cell) {
 }
 
 // NoteBackup records one finished archive and publishes the gateway's timeline.
-// kind is full, incremental, or merge.
+// kind is full, incremental, or merge. kind "failed" counts a backup that did
+// not finish; those runs add no archived bytes.
 func (s *Series) NoteBackup(kind string, bytes int64) {
 	if s == nil {
 		return
@@ -177,6 +178,11 @@ func (s *Series) NoteBackup(kind string, bytes int64) {
 	defer s.mu.Unlock()
 	c := &s.back[index(time.Now())]
 	stamp(c)
+	if kind == "failed" {
+		c.fail++
+		s.publish()
+		return
+	}
 	c.ok++
 	c.bytes += bytes
 	switch kind {

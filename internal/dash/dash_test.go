@@ -119,6 +119,7 @@ func TestSeriesKeepsTheLatestBucket(t *testing.T) {
 	s.NoteTier(false, 2, true)
 	s.NoteBackup("full", 1000)
 	s.NoteBackup("incremental", 40)
+	s.NoteBackup("failed", 9)
 	tier := s.Tier()
 	last := tier[len(tier)-1]
 	if last.OK != 2 || last.Fail != 2 || last.Bytes != 108 {
@@ -129,7 +130,7 @@ func TestSeriesKeepsTheLatestBucket(t *testing.T) {
 	}
 	back := s.Backup()
 	got := back[len(back)-1]
-	if got.Full != 1 || got.Incr != 1 || got.Bytes != 1040 {
+	if got.Full != 1 || got.Incr != 1 || got.OK != 2 || got.Fail != 1 || got.Bytes != 1040 {
 		t.Fatalf("backup %+v", got)
 	}
 }

@@ -909,6 +909,7 @@
               <span class="legend-item"><span class="dot" style="background:var(--green)"></span>Full</span>
               <span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Incremental</span>
               <span class="legend-item"><span class="dot" style="background:var(--violet)"></span>Merge</span>
+              <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed</span>
             </div>
             <div>24h rolling window</div>
           </div>
@@ -1610,19 +1611,22 @@ function renderTierChart(points) {
 
 function renderBackupChart(points) {
   const total = points.reduce((n, p) => n + (p.ok || 0), 0);
+  const failed = points.reduce((n, p) => n + (p.fail || 0), 0);
   const vol = points.reduce((n, p) => n + (p.bytes || 0), 0);
   document.getElementById("bk-note").textContent =
-    `${fmt.format(total)} backups finished · ${bytes(vol)} archived in the last 24h`;
+    `${fmt.format(total)} backups finished · ${fmt.format(failed)} failed · ${bytes(vol)} archived in the last 24h`;
   const series = [
     { color: "var(--green)", val: p => p.full || 0 },
     { color: "var(--blue)", val: p => p.incr || (p.ok && !p.full && !p.merge ? p.ok : 0) },
-    { color: "var(--violet)", val: p => p.merge || 0 }
+    { color: "var(--violet)", val: p => p.merge || 0 },
+    { color: "var(--red)", val: p => p.fail || 0 }
   ];
   drawChart("bk-chart", points, series, {
     isBytes: false,
     emptyText: "No backups recorded in the last 24 hours",
     tip: p => `<div class="tt-title">${shortClock(p.at)} – ${shortClock(p.at + 900)}</div>` +
       `<div class="tt-row"><span>Full / Incr / Merge</span><strong>${fmt.format(p.full || 0)} / ${fmt.format(p.incr || 0)} / ${fmt.format(p.merge || 0)}</strong></div>` +
+      `<div class="tt-row"><span>Failed</span><strong>${fmt.format(p.fail || 0)}</strong></div>` +
       `<div class="tt-row"><span>Volume</span><strong>${bytes(p.bytes || 0)}</strong></div>`
   });
 }

@@ -122,6 +122,9 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		snapshot, drop, err = backup.Execute(ctx, run, snapshot, req)
 		if err != nil {
 			a.log.Error("backup", "path", rel, "err", err)
+			if ctx.Err() == nil {
+				a.noteBackup("failed", 0)
+			}
 			stopRefresh()
 			mu.Lock()
 			st.BusyUntil = 0

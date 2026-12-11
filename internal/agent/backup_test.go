@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -139,6 +140,46 @@ func TestBackupPauseDoesNotStartATree(t *testing.T) {
 	if _, _, err := st.Get(ctx, backup.Key("a/alice")); err == nil {
 		t.Fatal("claimed a tree while backups are paused")
 	}
+}
+
+func TestBackupFailureIsCounted(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Nanosecond),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: t.TempDir(), ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	ag := New(cfg, memstore.New(), fs, nil, nil, nil)
+	sink := &noteSink{}
+	ag.SetActivity(sink)
+	ag.backupRun = failHpack{}
+	ag.backupPass(context.Background())
+	if len(sink.kinds) != 1 || sink.kinds[0] != "failed" {
+		t.Fatalf("notes %v", sink.kinds)
+	}
+}
+
+type noteSink struct {
+	kinds []string
+}
+
+func (n *noteSink) NoteTier(bool, int64, bool) {}
+
+func (n *noteSink) NoteBackup(kind string, _ int64) {
+	n.kinds = append(n.kinds, kind)
+}
+
+type failHpack struct{}
+
+func (failHpack) Run(context.Context, []string) error {
+	return errors.New("Failed to open ZIP volume for writing")
 }
 
 type fakeHpack struct {
