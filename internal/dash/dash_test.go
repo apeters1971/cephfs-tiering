@@ -144,8 +144,9 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	putFile(t, st, record.File{Path: "/e", Dev: 1, Inode: 5, Vol: 1, Size: 100, State: record.StatePromoted, Recalled: true})
 	putFile(t, st, record.File{Path: "/d", Dev: 1, Inode: 4, Size: 40, State: record.StateError, LastError: "pool full"})
 	raw, _ := json.Marshal(backup.State{
-		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000,
-		Incr: "incr-1", IncrBytes: 400, BusyUntil: time.Now().Add(time.Minute).UnixNano(),
+		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000, BaseCompressed: 250,
+		Incr: "incr-1", IncrBytes: 400, IncrCompressed: 40, TreeBytes: 5000,
+		BusyUntil: time.Now().Add(time.Minute).UnixNano(),
 	})
 	if _, err := st.Create(ctx, backup.Key("home/a"), raw); err != nil {
 		t.Fatal(err)
@@ -185,7 +186,7 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if len(view.Tiering.Errors) != 1 || view.Tiering.Errors[0].Path != "/d" || view.Tiering.Errors[0].Error != "pool full" {
 		t.Fatalf("tier errors %+v", view.Tiering.Errors)
 	}
-	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 {
+	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 || view.Backup.TreeBytes != 5000 || view.Backup.BackupBytes != 290 {
 		t.Fatalf("backup %+v", view.Backup)
 	}
 	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" {

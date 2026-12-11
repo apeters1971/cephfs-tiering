@@ -28,15 +28,19 @@ import (
 // claimed it. The next run is hashed across the gateways that are live, and
 // the previous full and incremental stay in archive_dir.
 type State struct {
-	Path         string `json:"path"`
-	Owner        string `json:"owner"`
-	BusyUntil    int64  `json:"busy_until,omitempty"`
-	Base         string `json:"base,omitempty"`
-	BaseBytes    int64  `json:"base_bytes,omitempty"`
-	Incr         string `json:"incr,omitempty"`
-	IncrBytes    int64  `json:"incr_bytes,omitempty"`
-	PendingMerge bool   `json:"pending_merge,omitempty"`
-	NextRun      int64  `json:"next_run,omitempty"`
+	Path           string `json:"path"`
+	Owner          string `json:"owner"`
+	BusyUntil      int64  `json:"busy_until,omitempty"`
+	Base           string `json:"base,omitempty"`
+	BaseBytes      int64  `json:"base_bytes,omitempty"`
+	BaseCompressed int64  `json:"base_compressed,omitempty"`
+	Incr           string `json:"incr,omitempty"`
+	IncrBytes      int64  `json:"incr_bytes,omitempty"`
+	IncrCompressed int64  `json:"incr_compressed,omitempty"`
+	// TreeBytes is ceph.dir.rbytes of the source directory.
+	TreeBytes    int64 `json:"tree_bytes,omitempty"`
+	PendingMerge bool  `json:"pending_merge,omitempty"`
+	NextRun      int64 `json:"next_run,omitempty"`
 }
 
 // Key is the KV name for a tree's relative path.
@@ -191,14 +195,15 @@ func archiveDir(name string) bool {
 
 // Request is one tree's HPACK invocation.
 type Request struct {
-	Bin      string
-	MergeBin string
-	Source   string
-	Prefix   string
-	Zip      string
-	MinSize  int64
-	Ratio    float64
-	Now      time.Time
+	Bin        string
+	MergeBin   string
+	Source     string
+	Prefix     string
+	Zip        string
+	MinSize    int64
+	VolumeSize string
+	Ratio      float64
+	Now        time.Time
 	// Token is passed as --authz to hpack and hmerge. Empty omits the flag.
 	Token string
 }
@@ -246,14 +251,16 @@ func full(ctx context.Context, run Runner, st State, req Request) (State, []stri
 	if err := run.Run(ctx, hpack(req, name, "")); err != nil {
 		return st, nil, err
 	}
-	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	sz, err := ArchiveSizes(filepath.Join(req.Prefix, name, "archive.json"))
 	if err != nil {
 		return st, nil, err
 	}
 	st.Base = name
-	st.BaseBytes = n
+	st.BaseBytes = sz.Uncompressed
+	st.BaseCompressed = recordedCompressed(sz)
 	st.Incr = ""
 	st.IncrBytes = 0
+	st.IncrCompressed = 0
 	st.PendingMerge = false
 	return st, nil, nil
 }
@@ -263,14 +270,15 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 	if err := run.Run(ctx, hpack(req, name, st.Base)); err != nil {
 		return st, nil, err
 	}
-	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	sz, err := ArchiveSizes(filepath.Join(req.Prefix, name, "archive.json"))
 	if err != nil {
 		return st, nil, err
 	}
 	prev := st.Incr
 	st.Incr = name
-	st.IncrBytes = n
-	if NeedsMerge(n, st.BaseBytes, req.Ratio) {
+	st.IncrBytes = sz.Uncompressed
+	st.IncrCompressed = recordedCompressed(sz)
+	if NeedsMerge(sz.Uncompressed, st.BaseBytes, req.Ratio) {
 		st.PendingMerge = true
 		return st, nil, nil
 	}
@@ -286,15 +294,25 @@ func merge(ctx context.Context, run Runner, st State, req Request) (State, []str
 	if err := run.Run(ctx, hmerge(req, st.Base, st.Incr, name)); err != nil {
 		return st, nil, err
 	}
-	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	sz, err := ArchiveSizes(filepath.Join(req.Prefix, name, "archive.json"))
 	if err != nil {
 		return st, nil, err
 	}
 	drop := []string{st.Base, st.Incr}
+	uncompressed := sz.Uncompressed
+	compressed := recordedCompressed(sz)
+	if !sz.HasUncompressed {
+		uncompressed = positive(st.BaseBytes) + positive(st.IncrBytes)
+	}
+	if !sz.HasCompressed {
+		compressed = positive(st.BaseCompressed) + positive(st.IncrCompressed)
+	}
 	st.Base = name
-	st.BaseBytes = n
+	st.BaseBytes = uncompressed
+	st.BaseCompressed = compressed
 	st.Incr = ""
 	st.IncrBytes = 0
+	st.IncrCompressed = 0
 	st.PendingMerge = false
 	return st, drop, nil
 }
@@ -303,6 +321,9 @@ func hpack(req Request, name, ref string) []string {
 	argv := []string{req.Bin, req.Source, req.Prefix, name, "-f", "-j", "--zip-prefix=" + req.Zip}
 	if req.MinSize > 0 {
 		argv = append(argv, "--min-size="+strconv.FormatInt(req.MinSize, 10))
+	}
+	if req.VolumeSize != "" {
+		argv = append(argv, "--volume-size="+req.VolumeSize)
 	}
 	if ref != "" {
 		argv = append(argv, "--ref", req.Prefix, ref)
@@ -328,19 +349,58 @@ func appendAuthz(argv []string, token string) []string {
 	return append(argv, "--authz="+token)
 }
 
-// Uncompressed reads sizes.uncompressed_bytes from an HPACK archive.json.
-func Uncompressed(path string) (int64, error) {
+// Sizes is the payload accounting hpack writes into archive.json.
+// Uncompressed is the ZIP payload before compression. Compressed is the
+// stored ZIP size. Either field may be absent; hmerge does not write them.
+type Sizes struct {
+	Uncompressed    int64
+	Compressed      int64
+	HasUncompressed bool
+	HasCompressed   bool
+}
+
+// ArchiveSizes reads sizes.uncompressed_bytes and sizes.compressed_bytes.
+func ArchiveSizes(path string) (Sizes, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return 0, err
+		return Sizes{}, err
 	}
 	var doc struct {
 		Sizes struct {
-			Uncompressed int64 `json:"uncompressed_bytes"`
+			Uncompressed *int64 `json:"uncompressed_bytes"`
+			Compressed   *int64 `json:"compressed_bytes"`
 		} `json:"sizes"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
-		return 0, fmt.Errorf("%s: %w", path, err)
+		return Sizes{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return doc.Sizes.Uncompressed, nil
+	var sz Sizes
+	if doc.Sizes.Uncompressed != nil {
+		sz.Uncompressed = *doc.Sizes.Uncompressed
+		sz.HasUncompressed = true
+	}
+	if doc.Sizes.Compressed != nil {
+		sz.Compressed = *doc.Sizes.Compressed
+		sz.HasCompressed = true
+	}
+	return sz, nil
+}
+
+// recordedCompressed returns the stored size, or -1 when archive.json was
+// read and did not name one. Zero would be read again on the next pass.
+func recordedCompressed(sz Sizes) int64 {
+	if !sz.HasCompressed {
+		return -1
+	}
+	if sz.Compressed > 0 {
+		return sz.Compressed
+	}
+	return -1
+}
+
+func positive(n int64) int64 {
+	if n > 0 {
+		return n
+	}
+	return 0
 }

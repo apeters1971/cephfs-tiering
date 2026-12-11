@@ -882,14 +882,24 @@
           <div class="kpi-sub" id="merging">waiting to merge</div>
         </div>
         <div class="kpi violet">
-          <div class="kpi-label">Full volume</div>
-          <div class="kpi-val" id="full-bytes">–</div>
-          <div class="kpi-sub" id="full-n">full archives</div>
+          <div class="kpi-label">Logical size</div>
+          <div class="kpi-val" id="tree-bytes">–</div>
+          <div class="kpi-sub" id="tree-bytes-s">ceph.dir.rbytes</div>
         </div>
         <div class="kpi amber">
-          <div class="kpi-label">Incremental volume</div>
+          <div class="kpi-label">Stored size</div>
+          <div class="kpi-val" id="stored-bytes">–</div>
+          <div class="kpi-sub" id="stored-s">compressed in archive.json</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Full payload</div>
+          <div class="kpi-val" id="full-bytes">–</div>
+          <div class="kpi-sub" id="full-n">uncompressed ZIP payload</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Incremental payload</div>
           <div class="kpi-val" id="incr-bytes">–</div>
-          <div class="kpi-sub" id="incr-n">incrementals kept</div>
+          <div class="kpi-sub" id="incr-n">uncompressed, kept beside the full</div>
         </div>
       </div>
 
@@ -1609,6 +1619,13 @@ function renderTierChart(points) {
   });
 }
 
+function compressionRatio(logical, stored) {
+  if (!logical || !stored || stored <= 0) return "";
+  let text = (logical / stored).toFixed(1);
+  if (text.endsWith(".0")) text = text.slice(0, -2);
+  return "1:" + text;
+}
+
 function renderBackupChart(points) {
   const total = points.reduce((n, p) => n + (p.ok || 0), 0);
   const failed = points.reduce((n, p) => n + (p.fail || 0), 0);
@@ -1735,10 +1752,15 @@ async function tick() {
     document.getElementById("trees-s").textContent = fmt.format(s.backup.full) + " with a full archive";
     document.getElementById("bk-running").textContent = fmt.format(s.backup.running);
     document.getElementById("merging").textContent = fmt.format(s.backup.merging) + " waiting to merge";
+    document.getElementById("tree-bytes").textContent = bytes(s.backup.tree_bytes || 0);
+    document.getElementById("tree-bytes-s").textContent = "ceph.dir.rbytes";
+    const ratio = compressionRatio(s.backup.tree_bytes, s.backup.backup_bytes);
+    document.getElementById("stored-bytes").textContent = bytes(s.backup.backup_bytes || 0);
+    document.getElementById("stored-s").textContent = ratio ? ratio + " · compressed" : "compressed in archive.json";
     document.getElementById("full-bytes").textContent = bytes(s.backup.full_bytes);
-    document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " full archives";
+    document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " uncompressed ZIP payloads";
     document.getElementById("incr-bytes").textContent = bytes(s.backup.incremental_bytes);
-    document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " incrementals kept";
+    document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " uncompressed";
     const tabBk = document.getElementById("tab-bk");
     tabBk.style.display = s.backup.running > 0 ? "" : "none";
     tabBk.textContent = fmt.format(s.backup.running);
@@ -1879,6 +1901,7 @@ function renderConfig(c) {
               ["Binaries", `<span class="mono">${esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")}</span>`],
               ["Local images", `<span class="mono">${esc(c.backup.archive_dir || "—")}</span>`],
               ["ZIP prefix", `<span class="mono">${esc(c.backup.zip_prefix || "—")}</span>`],
+              ["ZIP volume", `<span class="mono">${esc(c.backup.volume_size || "10G")}</span>`],
               ["Storage token", c.backup.token_set ? `<span class="pill on">configured</span>` : `<span style="color:var(--muted)">not set</span>`],
               ["Inline below", `<span class="mono">${bytes(c.backup.min_size)}</span>`]
             ])}

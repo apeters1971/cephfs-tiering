@@ -97,14 +97,16 @@ type RunningBackup struct {
 
 // Backups is the current backup records in the shared store.
 type Backups struct {
-	Trees     int             `json:"trees"`
-	Running   int             `json:"running"`
-	Full      int             `json:"full"`
-	Incr      int             `json:"incremental"`
-	Merging   int             `json:"merging"`
-	FullBytes int64           `json:"full_bytes"`
-	IncrBytes int64           `json:"incremental_bytes"`
-	Active    []RunningBackup `json:"active"`
+	Trees       int             `json:"trees"`
+	Running     int             `json:"running"`
+	Full        int             `json:"full"`
+	Incr        int             `json:"incremental"`
+	Merging     int             `json:"merging"`
+	FullBytes   int64           `json:"full_bytes"`
+	IncrBytes   int64           `json:"incremental_bytes"`
+	TreeBytes   int64           `json:"tree_bytes"`
+	BackupBytes int64           `json:"backup_bytes"`
+	Active      []RunningBackup `json:"active"`
 }
 
 // ControlStatus is the cluster pause, the same document on every gateway.
@@ -283,6 +285,15 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		if st.Incr != "" {
 			view.Backup.Incr++
 			view.Backup.IncrBytes += st.IncrBytes
+		}
+		if st.TreeBytes > 0 {
+			view.Backup.TreeBytes += st.TreeBytes
+		}
+		if st.BaseCompressed > 0 {
+			view.Backup.BackupBytes += st.BaseCompressed
+		}
+		if st.IncrCompressed > 0 {
+			view.Backup.BackupBytes += st.IncrCompressed
 		}
 		if st.PendingMerge {
 			view.Backup.Merging++

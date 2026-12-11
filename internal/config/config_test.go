@@ -171,6 +171,14 @@ func TestArchiveDirOnTheMountNeedsNoBackup(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	if cfg.Backup.VolumeSize != "10G" {
+		t.Fatalf("volume size %q", cfg.Backup.VolumeSize)
+	}
+	cfg.Backup.VolumeSize = "10GB"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted a volume size hpack cannot parse")
+	}
+	cfg.Backup.VolumeSize = "10G"
 	cfg.Backup.ArchiveDir = mount
 	if err := os.WriteFile(filepath.Join(mount, ".nobackup"), nil, 0o644); err != nil {
 		t.Fatal(err)

@@ -6,10 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"cephfs-tiering/internal/backup"
+	"cephfs-tiering/internal/fsys"
 	"cephfs-tiering/internal/store"
 )
 
@@ -101,7 +104,8 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		Bin: a.cfg.Backup.Bin, MergeBin: a.cfg.Backup.MergeBin,
 		Source: tree, Prefix: filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel)),
 		Zip: backup.TreeZip(a.cfg.Backup.ZipPrefix, rel), MinSize: a.cfg.Backup.MinSize,
-		Ratio: a.cfg.Backup.FullRatio, Now: time.Now(), Token: a.cfg.Backup.Token,
+		VolumeSize: volumeSize(a.cfg.Backup.VolumeSize),
+		Ratio:      a.cfg.Backup.FullRatio, Now: time.Now(), Token: a.cfg.Backup.Token,
 	}
 	interval := a.cfg.Backup.Interval.D()
 	if interval <= 0 {
@@ -154,6 +158,9 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			continue
 		}
 		stopRefresh()
+		if n, err := treeBytes(a.fs, tree); err == nil {
+			st.TreeBytes = n
+		}
 		st.BusyUntil = 0
 		st.NextRun = time.Now().Add(interval).UnixNano()
 		err = a.putTree(ctx, key, st, &rev)
@@ -181,6 +188,64 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		a.log.Info("backup", "path", rel, "base", st.Base, "incremental", st.Incr)
 		return
 	}
+}
+
+func volumeSize(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "10G"
+	}
+	return s
+}
+
+const rbytesXattr = "ceph.dir.rbytes"
+
+func treeBytes(fs fsys.Ops, path string) (int64, error) {
+	if fs == nil || path == "" {
+		return 0, os.ErrNotExist
+	}
+	raw, err := fs.Xattr(path, rbytesXattr)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+}
+
+// measureTree records the live Ceph tree size and, for an archive written
+// before compressed bytes were stored, reads them from archive.json.
+func (a *Agent) measureTree(st *backup.State, tree, rel string) bool {
+	changed := false
+	if n, err := treeBytes(a.fs, tree); err == nil && n != st.TreeBytes {
+		st.TreeBytes = n
+		changed = true
+	}
+	prefix := filepath.Join(a.cfg.Backup.ArchiveDir, filepath.FromSlash(rel))
+	if fillCompressed(prefix, st.Base, &st.BaseCompressed) {
+		changed = true
+	}
+	if fillCompressed(prefix, st.Incr, &st.IncrCompressed) {
+		changed = true
+	}
+	return changed
+}
+
+func fillCompressed(prefix, name string, dest *int64) bool {
+	if name == "" || *dest != 0 {
+		return false
+	}
+	sz, err := backup.ArchiveSizes(filepath.Join(prefix, name, "archive.json"))
+	if err != nil {
+		return false
+	}
+	*dest = backupRecorded(sz)
+	return true
+}
+
+func backupRecorded(sz backup.Sizes) int64 {
+	if sz.HasCompressed && sz.Compressed > 0 {
+		return sz.Compressed
+	}
+	return -1
 }
 
 func (a *Agent) removeInterrupted(rel string, st backup.State) {
@@ -263,7 +328,13 @@ func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.St
 	// The lease has expired, so no gateway is writing this tree. A failed or
 	// killed hpack leaves its directory next to the images the record names.
 	a.removeInterrupted(rel, st)
+	changed := a.measureTree(&st, tree, rel)
 	if !backup.Due(st, now) {
+		if changed {
+			if err := a.putTree(ctx, key, st, &rev); err != nil && !errors.Is(err, store.ErrNotFound) {
+				a.log.Warn("backup sizes", "path", rel, "err", err)
+			}
+		}
 		return backup.State{}, 0, false
 	}
 	st.Owner = a.id

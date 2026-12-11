@@ -92,6 +92,22 @@ func TestInterruptedKeepsTheRecordedImages(t *testing.T) {
 	}
 }
 
+func TestArchiveSizesReadsCompressedBytes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "archive.json")
+	body := []byte(`{"sizes":{"uncompressed_bytes":3500,"compressed_bytes":1000}}`)
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ArchiveSizes(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.HasUncompressed || got.Uncompressed != 3500 || !got.HasCompressed || got.Compressed != 1000 {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestAssigneeFollowsTheLiveSet(t *testing.T) {
 	live := []string{"gw-2", "gw-1"}
 	rel := "cern/home/a/alice"

@@ -41,7 +41,7 @@ func TestBackupFullThenMergeWhenTheIncrementalIsLarge(t *testing.T) {
 	ag.backupRun = run
 
 	ag.backupPass(context.Background())
-	if len(run.argv) != 1 || run.argv[0][0] != "hpack" || !hasArg(run.argv[0], "--zip-prefix=root://eos:1094//tape/hpack/a/alice") {
+	if len(run.argv) != 1 || run.argv[0][0] != "hpack" || !hasArg(run.argv[0], "--zip-prefix=root://eos:1094//tape/hpack/a/alice") || !hasArg(run.argv[0], "--volume-size=10G") {
 		t.Fatalf("full argv %v", run.argv)
 	}
 
@@ -299,6 +299,64 @@ func TestBusyTreeKeepsItsArchive(t *testing.T) {
 	ag.backupPass(context.Background())
 	if _, err := os.Stat(partial); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIdleTreeRecordsTheCephSizeAndCompressedBytes(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	if err := fs.SetXattr("/mnt/a/alice", "ceph.dir.rbytes", "3500"); err != nil {
+		t.Fatal(err)
+	}
+	archive := t.TempDir()
+	base := "full-2026-12-07_12-00-00"
+	dir := filepath.Join(archive, "a", "alice", base)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"sizes":{"uncompressed_bytes":3500,"compressed_bytes":1000}}`)
+	if err := os.WriteFile(filepath.Join(dir, "archive.json"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(24 * time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: archive, ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	st := memstore.New()
+	raw, err := encodeBackup(backup.State{
+		Path: "/mnt/a/alice", Owner: "gw-2", Base: base, BaseBytes: 3500,
+		NextRun: time.Now().Add(time.Hour).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), backup.Key("a/alice"), raw); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	run := &fakeHpack{}
+	ag.backupRun = run
+	ag.backupPass(context.Background())
+	if len(run.argv) != 0 {
+		t.Fatalf("ran %v", run.argv)
+	}
+	gotRaw, _, err := st.Get(context.Background(), backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeBackup(gotRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TreeBytes != 3500 || got.BaseCompressed != 1000 || got.BaseBytes != 3500 {
+		t.Fatalf("state %+v", got)
 	}
 }
 

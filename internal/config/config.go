@@ -32,7 +32,9 @@ type BackupConfig struct {
 	MergeBin   string   `yaml:"merge_bin"`
 	ArchiveDir string   `yaml:"archive_dir"`
 	ZipPrefix  string   `yaml:"zip_prefix"`
-	MinSize    int64    `yaml:"min_size"`
+	// VolumeSize is passed to hpack as --volume-size. Empty becomes 10G.
+	VolumeSize string `yaml:"volume_size"`
+	MinSize    int64  `yaml:"min_size"`
 	// Token is an optional cold-storage bearer. When set, hpack and hmerge
 	// are given --authz=<token>, which they append to each ZIP URL. It is
 	// not written into archive.json.
@@ -374,6 +376,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Backup.ArchiveDir == "" {
 		c.Backup.ArchiveDir = "/var/lib/cephfs-tiering/backup"
 	}
+	if strings.TrimSpace(c.Backup.VolumeSize) == "" {
+		c.Backup.VolumeSize = "10G"
+	}
 	c.dashboardDefaults()
 	if !c.Backup.Enabled {
 		return
@@ -582,6 +587,9 @@ func (c Config) Validate() error {
 		if c.Backup.MinSize < 0 {
 			return fmt.Errorf("backup.min_size must be >= 0")
 		}
+		if !validVolumeSize(c.Backup.VolumeSize) {
+			return fmt.Errorf("backup.volume_size must be a size such as 10G, 512M, or a byte count")
+		}
 		if err := c.archiveDir(); err != nil {
 			return err
 		}
@@ -742,6 +750,31 @@ func (c Config) ClientURL() string {
 		host = "127.0.0.1"
 	}
 	return fmt.Sprintf("nats://%s:%d", host, c.NATS.Port)
+}
+
+// validVolumeSize accepts the forms hpack parses for --volume-size:
+// a byte count, or a count with a K, M, G, or T suffix.
+func validVolumeSize(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 || (i < len(s) && i+1 != len(s)) {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	switch s[i] {
+	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't':
+		return true
+	default:
+		return false
+	}
 }
 
 func under(root, path string) bool {

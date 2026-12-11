@@ -135,6 +135,8 @@ backup:
   merge_bin: hmerge
   archive_dir: /var/lib/cephfs-tiering/backup
   zip_prefix: root://xrootd.example:1094//tape/hpack
+  # hpack --volume-size. Empty means 10G.
+  volume_size: 10G
   min_size: 1048576
   # Optional. Passed to hpack and hmerge as --authz. Not written into archive.json.
   token: ""
