@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -117,7 +118,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 	var status statusLine
 	refreshCtx, stopRefresh := context.WithCancel(ctx)
 	defer stopRefresh()
-	go a.keepBackup(refreshCtx, &mu, key, &st, &rev, &status)
+	go a.keepBackup(refreshCtx, &mu, key, &st, &rev, &status, rel)
 	req.OnProgress = status.set
 
 	for {
@@ -144,7 +145,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			st.NextRun = time.Now().Add(backupRetry).UnixNano()
 			err = a.putTree(ctx, key, st, &rev)
 			mu.Unlock()
-			a.removeInterrupted(rel, kept)
+			a.removeInterrupted(ctx, rel, kept)
 			if err != nil {
 				a.log.Error("backup state", "path", rel, "err", err)
 			}
@@ -180,7 +181,13 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			return
 		}
 		for _, name := range drop {
-			if unsafeArchive(name) || backup.Remote(req.Prefix) {
+			if unsafeArchive(name) {
+				continue
+			}
+			if strings.HasPrefix(req.Prefix, "root://") || strings.HasPrefix(req.Zip, "root://") {
+				a.removeRootArchive(ctx, rel, name)
+			}
+			if backup.Remote(req.Prefix) {
 				continue
 			}
 			if err := os.RemoveAll(filepath.Join(req.Prefix, name)); err != nil {
@@ -258,8 +265,11 @@ func backupRecorded(sz backup.Sizes) int64 {
 	return -1
 }
 
-func (a *Agent) removeInterrupted(rel string, st backup.State) {
+func (a *Agent) removeInterrupted(ctx context.Context, rel string, st backup.State) {
 	prefix := backup.TreePrefix(a.cfg.Backup.ArchiveDir, rel)
+	if strings.HasPrefix(prefix, "root://") || strings.HasPrefix(backup.TreeZip(a.cfg.Backup.ZipPrefix, rel), "root://") {
+		a.removeRootLeftovers(ctx, rel, st)
+	}
 	if backup.Remote(prefix) {
 		return
 	}
@@ -280,6 +290,130 @@ func (a *Agent) removeInterrupted(rel string, st backup.State) {
 	}
 }
 
+// removeRootLeftovers deletes unfinished archive directories on a root://
+// SquashFS prefix and the matching ZIP prefix. The recorded full and
+// incremental are left in place.
+func (a *Agent) removeRootLeftovers(ctx context.Context, rel string, st backup.State) {
+	for _, root := range a.rootArchives(rel) {
+		names, err := a.xrdfs.List(ctx, root)
+		if err != nil {
+			if !a.noteMissingXrdfs(err) {
+				a.log.Warn("backup cleanup", "path", rel, "err", err)
+			}
+			continue
+		}
+		for _, name := range names {
+			if !backup.Leftover(name, st.Base, st.Incr) {
+				continue
+			}
+			a.removeRootArchive(ctx, rel, name)
+		}
+	}
+}
+
+func (a *Agent) removeRootArchive(ctx context.Context, rel, name string) {
+	if unsafeArchive(name) {
+		return
+	}
+	for _, root := range a.rootArchives(rel) {
+		target := backup.JoinRoot(root, name)
+		removed, err := a.xrdfs.RemoveTree(ctx, target)
+		if err != nil {
+			if a.noteMissingXrdfs(err) {
+				return
+			}
+			a.log.Warn("backup cleanup", "path", rel, "archive", name, "err", err)
+			continue
+		}
+		if removed {
+			a.log.Info("backup cleanup", "path", rel, "archive", name, "url", target)
+		}
+	}
+}
+
+func (a *Agent) rootArchives(rel string) []string {
+	var roots []string
+	seen := map[string]bool{}
+	for _, root := range []string{
+		backup.TreePrefix(a.cfg.Backup.ArchiveDir, rel),
+		backup.TreeZip(a.cfg.Backup.ZipPrefix, rel),
+	} {
+		root = strings.TrimRight(strings.TrimSpace(root), "/")
+		if !strings.HasPrefix(root, "root://") || seen[root] {
+			continue
+		}
+		seen[root] = true
+		roots = append(roots, root)
+	}
+	return roots
+}
+
+func (a *Agent) noteMissingXrdfs(err error) bool {
+	if err == nil || !errors.Is(err, exec.ErrNotFound) {
+		return false
+	}
+	a.xrdfsOnce.Do(func() {
+		a.log.Warn("backup xrdfs", "err", err)
+	})
+	return true
+}
+
+func (a *Agent) watchZips(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64, status *statusLine, rel string) {
+	zip := backup.TreeZip(a.cfg.Backup.ZipPrefix, rel)
+	if !strings.HasPrefix(strings.TrimSpace(zip), "root://") {
+		return
+	}
+	if _, err := exec.LookPath(a.xrdfs.Bin); err != nil && a.xrdfs.Bin == "" {
+		if _, err2 := exec.LookPath("xrdfs"); err2 != nil {
+			a.noteMissingXrdfs(err2)
+			return
+		}
+	}
+	every := a.zipEvery
+	if every <= 0 {
+		every = time.Minute
+	}
+	a.publishZips(ctx, mu, key, st, rev, status, rel, zip)
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			a.publishZips(ctx, mu, key, st, rev, status, rel, zip)
+		}
+	}
+}
+
+func (a *Agent) publishZips(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64, status *statusLine, rel, zip string) {
+	mu.Lock()
+	base, incr := st.Base, st.Incr
+	mu.Unlock()
+	line, err := backup.ZipProgress(ctx, a.xrdfs, zip, base, incr)
+	if err != nil {
+		if ctx.Err() == nil && !a.noteMissingXrdfs(err) {
+			a.log.Warn("backup zip", "path", rel, "err", err)
+		}
+		return
+	}
+	if line == "" {
+		return
+	}
+	status.set(line)
+	mu.Lock()
+	defer mu.Unlock()
+	if ctx.Err() != nil || st.Progress == line {
+		return
+	}
+	st.Progress = line
+	if err := a.putTree(ctx, key, *st, rev); err != nil && ctx.Err() == nil {
+		a.log.Warn("backup progress", "path", rel, "err", err)
+		return
+	}
+	a.log.Info("backup progress", "path", rel, "status", line)
+}
+
 func unsafeArchive(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return true
@@ -292,7 +426,8 @@ func unsafeArchive(name string) bool {
 	return false
 }
 
-func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64, status *statusLine) {
+func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *backup.State, rev *uint64, status *statusLine, rel string) {
+	go a.watchZips(ctx, mu, key, st, rev, status, rel)
 	every := a.backupTick
 	if every <= 0 {
 		every = 30 * time.Second
@@ -310,7 +445,7 @@ func (a *Agent) keepBackup(ctx context.Context, mu *sync.Mutex, key string, st *
 				return
 			}
 			line := status.get()
-			if line != "" {
+			if line != "" && line != "starting" {
 				st.Progress = line
 			}
 			st.BusyUntil = time.Now().Add(2 * time.Minute).UnixNano()
@@ -377,7 +512,7 @@ func (a *Agent) claimTree(ctx context.Context, key, tree, rel string) (backup.St
 	}
 	// The lease has expired, so no gateway is writing this tree. A failed or
 	// killed hpack leaves its directory next to the images the record names.
-	a.removeInterrupted(rel, st)
+	a.removeInterrupted(ctx, rel, st)
 	changed := a.measureTree(&st, tree, rel)
 	if !backup.Due(st, now) {
 		if changed {

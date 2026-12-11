@@ -64,11 +64,15 @@ type Agent struct {
 	// backupTick is how often a running backup publishes its status.
 	// Zero means 30 seconds.
 	backupTick time.Duration
-	activity   Activity
-	tape       archive.Client
-	wg         sync.WaitGroup
-	lastBps    int64
-	lastFps    int64
+	// zipEvery is how often a root:// ZIP prefix is listed. Zero means 1 minute.
+	zipEvery  time.Duration
+	xrdfs     backup.Xrdfs
+	xrdfsOnce sync.Once
+	activity  Activity
+	tape      archive.Client
+	wg        sync.WaitGroup
+	lastBps   int64
+	lastFps   int64
 
 	table []volume.Entry
 	devs  map[int]uint64

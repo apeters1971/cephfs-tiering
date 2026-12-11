@@ -221,12 +221,25 @@ func Interrupted(dir, base, incr string) ([]string, error) {
 }
 
 func archiveDir(name string) bool {
+	_, ok := archiveWhen(name)
+	return ok
+}
+
+// Leftover reports an archive directory that is not the recorded full or incremental.
+func Leftover(name, base, incr string) bool {
+	return archiveDir(name) && name != base && name != incr
+}
+
+func archiveWhen(name string) (time.Time, bool) {
 	kind, rest, ok := strings.Cut(name, "-")
 	if !ok || (kind != "full" && kind != "incr" && kind != "merge") {
-		return false
+		return time.Time{}, false
 	}
 	t, err := time.Parse("2006-01-02_15-04-05", rest)
-	return err == nil && t.Format("2006-01-02_15-04-05") == rest
+	if err != nil || t.Format("2006-01-02_15-04-05") != rest {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // Request is one tree's HPACK invocation.

@@ -374,6 +374,157 @@ func TestRestartRemovesAnInterruptedArchive(t *testing.T) {
 	}
 }
 
+func TestRemoteLeftoverIsRemovedOnBothPrefixes(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	log := filepath.Join(t.TempDir(), "ops")
+	script := filepath.Join(t.TempDir(), "xrdfs")
+	body := `#!/bin/sh
+op=$2
+path=$3
+echo "$op $path" >> "` + log + `"
+case "$op" in
+ls)
+  case "$path" in
+  */a/alice)
+    echo "$path/full-2026-12-07_12-00-00"
+    echo "$path/full-2026-12-08_12-00-00"
+    ;;
+  */full-2026-12-08_12-00-00)
+    echo "$path/archive.0.zip"
+    ;;
+  esac
+  ;;
+stat)
+  case "$path" in
+  *.zip) printf 'Size:   1048576\nFlags:  16 (IsReadable)\n' ;;
+  *) printf 'Size:   4096\nFlags:  19 (IsDir|IsReadable)\n' ;;
+  esac
+  ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(24 * time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: "root://eos.example.org//eos/meta",
+			ZipPrefix:  "root://eos.example.org:1094//eos/tape/hpack",
+		},
+	}
+	kv := memstore.New()
+	raw, err := encodeBackup(backup.State{
+		Path: "/mnt/a/alice", Base: "full-2026-12-07_12-00-00",
+		NextRun: time.Now().Add(time.Hour).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Create(context.Background(), backup.Key("a/alice"), raw); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, kv, fs, nil, nil, nil)
+	ag.xrdfs.Bin = script
+	ag.backupPass(context.Background())
+	ops, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(ops)
+	for _, path := range []string{
+		"rm /eos/meta/a/alice/full-2026-12-08_12-00-00/archive.0.zip",
+		"rmdir /eos/meta/a/alice/full-2026-12-08_12-00-00",
+		"rm /eos/tape/hpack/a/alice/full-2026-12-08_12-00-00/archive.0.zip",
+		"rmdir /eos/tape/hpack/a/alice/full-2026-12-08_12-00-00",
+	} {
+		if !strings.Contains(text, path) {
+			t.Fatalf("missing %s in %s", path, text)
+		}
+	}
+	if strings.Contains(text, "rm /eos/meta/a/alice/full-2026-12-07_12-00-00") || strings.Contains(text, "rmdir /eos/tape/hpack/a/alice/full-2026-12-07_12-00-00") {
+		t.Fatal(text)
+	}
+}
+
+func TestRemoteZipCountIsPublished(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	script := filepath.Join(t.TempDir(), "xrdfs")
+	body := `#!/bin/sh
+op=$2
+path=$3
+case "$op" in
+ls)
+  case "$path" in
+  */a/alice) echo "$path/full-2026-12-11_15-00-00" ;;
+  */full-2026-12-11_15-00-00)
+    echo "$path/archive.0.zip"
+    echo "$path/archive.1.zip"
+    ;;
+  esac
+  ;;
+stat) printf 'Size:   26843545600\nFlags:  16 (IsReadable)\n' ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: "root://eos.example.org//eos/meta",
+			ZipPrefix:  "root://eos.example.org//eos/tape/hpack",
+		},
+	}
+	kv := memstore.New()
+	ag := New(cfg, kv, fs, nil, nil, nil)
+	ag.xrdfs.Bin = script
+	ag.zipEvery = 15 * time.Millisecond
+	release := make(chan struct{})
+	run := &holdHpack{release: release, started: make(chan struct{})}
+	ag.backupRun = run
+	done := make(chan struct{})
+	go func() {
+		ag.backupPass(context.Background())
+		close(done)
+	}()
+	select {
+	case <-run.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backup did not start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var got backup.State
+	for time.Now().Before(deadline) {
+		raw, _, err := kv.Get(context.Background(), backup.Key("a/alice"))
+		if err == nil {
+			got, _ = decodeBackup(raw)
+			if got.Progress == "2 ZIP files · 50 GiB" {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	<-done
+	if got.Progress != "2 ZIP files · 50 GiB" {
+		t.Fatalf("progress %q", got.Progress)
+	}
+}
+
 func TestBusyTreeKeepsItsArchive(t *testing.T) {
 	fs := fsys.NewMem()
 	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
@@ -552,10 +703,13 @@ func (h *holdHpack) RunWatch(ctx context.Context, argv []string, report func(str
 		return nil, errors.New("argv")
 	}
 	name, dir := argv[3], argv[2]
+	body := []byte(`{"sizes":{"uncompressed_bytes":40,"compressed_bytes":10}}`)
+	if strings.Contains(dir, "://") {
+		return body, nil
+	}
 	if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
 		return nil, err
 	}
-	body := []byte(`{"sizes":{"uncompressed_bytes":40,"compressed_bytes":10}}`)
 	if err := os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644); err != nil {
 		return nil, err
 	}
