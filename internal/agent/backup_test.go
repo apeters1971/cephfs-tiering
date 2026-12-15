@@ -333,7 +333,7 @@ func TestBackupContinuesAnImageWrittenByAnotherGateway(t *testing.T) {
 	st := memstore.New()
 	prev := backup.State{
 		Path: "/mnt/a/alice", Owner: "gw-2",
-		Base: "full-2000-01-01_00-00-00", BaseBytes: 100,
+		Base: "full-2000-01-01_00-00-00", BaseBytes: 100, BaseImage: 10000,
 	}
 	raw, err := encodeBackup(prev)
 	if err != nil {

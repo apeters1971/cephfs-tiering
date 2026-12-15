@@ -89,6 +89,7 @@ type BackupView struct {
 	Enabled    bool    `json:"enabled"`
 	Level      int     `json:"level"`
 	Interval   string  `json:"interval,omitempty"`
+	Keep       int     `json:"keep"`
 	FullRatio  float64 `json:"full_ratio"`
 	MaxTasks   int     `json:"max_tasks"`
 	Bin        string  `json:"bin,omitempty"`
@@ -184,6 +185,7 @@ func Describe(cfg config.Config) ConfigView {
 			Enabled:    cfg.Backup.Enabled,
 			Level:      cfg.Backup.Level,
 			Interval:   prettyDuration(cfg.Backup.Interval.D()),
+			Keep:       cfg.Backup.Keep,
 			FullRatio:  cfg.Backup.FullRatio,
 			MaxTasks:   cfg.Backup.MaxTasks,
 			Bin:        cfg.Backup.Bin,

@@ -480,6 +480,8 @@
   /* Charts */
   .chart-wrap { position: relative; width: 100%; }
   .chart-svg { width: 100%; height: 195px; display: block; overflow: visible; }
+  .retain-wrap { width: 100%; max-height: 440px; overflow: auto; }
+  .retain-svg { width: 100%; height: auto; display: block; }
   .chart-legend {
     display: flex;
     align-items: center;
@@ -943,6 +945,28 @@
               <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed</span>
             </div>
             <div>24h rolling window</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Retention</h2>
+            <div class="panel-sub" id="bk-map-note">Last 30 days · one row per tree</div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="retain-wrap">
+            <svg class="retain-svg" id="bk-map" role="img" aria-label="Backup retention map"></svg>
+          </div>
+          <div class="chart-legend">
+            <div class="legend-items">
+              <span class="legend-item"><span class="dot" style="background:var(--green)"></span>Full</span>
+              <span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Incremental</span>
+              <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed</span>
+            </div>
+            <div id="bk-map-axis">Days kept</div>
           </div>
         </div>
       </div>
@@ -1682,6 +1706,76 @@ function compressionRatio(logical, stored) {
   return "1:" + text;
 }
 
+function renderRetention(b) {
+  const keep = b.keep > 0 ? b.keep : 30;
+  const rows = b.rows || [];
+  const marks = b.marks || [];
+  const note = document.getElementById("bk-map-note");
+  const axis = document.getElementById("bk-map-axis");
+  const svg = document.getElementById("bk-map");
+  note.textContent = `Last ${fmt.format(keep)} days · one row per tree`;
+  axis.textContent = `${fmt.format(keep)} days kept`;
+  const width = 960;
+  const left = 156;
+  const top = 12;
+  const right = 12;
+  const bottom = 28;
+  const rowH = 18;
+  if (!rows.length) {
+    const h = 72;
+    svg.setAttribute("viewBox", `0 0 ${width} ${h}`);
+    svg.setAttribute("height", String(h));
+    svg.innerHTML = `<text x="${width / 2}" y="40" text-anchor="middle" fill="var(--muted)" font-size="12" font-family="var(--sans)">No backup trees yet</text>`;
+    return;
+  }
+  const height = top + rows.length * rowH + bottom;
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("height", String(height));
+  const plotW = width - left - right;
+  const today = Math.floor(Date.now() / 86400000);
+  const first = today - keep + 1;
+  const colW = plotW / keep;
+  const yOf = {};
+  rows.forEach((p, i) => { yOf[p] = top + i * rowH + rowH / 2; });
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  let html = "";
+  for (let i = 0; i < rows.length; i++) {
+    const y = top + i * rowH;
+    if (i % 2 === 0) {
+      html += `<rect x="${left}" y="${y}" width="${plotW}" height="${rowH}" fill="var(--chip-bg)" opacity="0.45"></rect>`;
+    }
+    const label = shortTree(rows[i]);
+    html += `<text x="${left - 8}" y="${y + 12}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--mono)">${esc(label)}<title>${esc(rows[i])}</title></text>`;
+  }
+  for (let d = 0; d < keep; d++) {
+    if (d % 5 !== 0 && d !== keep - 1) continue;
+    const x = left + d * colW + colW / 2;
+    const when = new Date((first + d) * 86400000);
+    const label = months[when.getUTCMonth()] + " " + when.getUTCDate();
+    html += `<text x="${x}" y="${height - 8}" text-anchor="middle" fill="var(--faint)" font-size="10" font-family="var(--mono)">${label}</text>`;
+  }
+  const color = { full: "var(--green)", incremental: "var(--blue)", failed: "var(--red)" };
+  const shift = { full: -3.5, incremental: 0, failed: 3.5 };
+  for (const m of marks) {
+    const y = yOf[m.path];
+    if (y == null || !m.at) continue;
+    const day = Math.floor((m.at * 1000) / 86400000) - first;
+    if (day < 0 || day >= keep) continue;
+    const x = left + day * colW + colW / 2 + (shift[m.kind] || 0);
+    const fill = color[m.kind] || "var(--muted)";
+    const when = new Date(m.at * 1000);
+    const stamp = when.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    html += `<circle cx="${x.toFixed(1)}" cy="${y}" r="4" fill="${fill}"><title>${esc(m.path)} · ${esc(m.kind)} · ${stamp}</title></circle>`;
+  }
+  svg.innerHTML = html;
+}
+
+function shortTree(p) {
+  const parts = String(p || "").split("/").filter(Boolean);
+  if (parts.length <= 2) return parts.join("/") || String(p || "");
+  return parts.slice(-2).join("/");
+}
+
 function renderBackupChart(points) {
   const total = points.reduce((n, p) => n + (p.ok || 0), 0);
   const failed = points.reduce((n, p) => n + (p.fail || 0), 0);
@@ -1754,6 +1848,7 @@ function paintBackup(s) {
   tabBkErr.style.display = nFail > 0 ? "" : "none";
   tabBkErr.textContent = fmt.format(nFail);
   renderBackupChart(s.backup_timeline || []);
+  renderRetention(b);
 
   const showFail = bkList === "failed";
   document.getElementById("bk-tab-running").classList.toggle("active", !showFail);
@@ -2005,7 +2100,8 @@ function renderConfig(c) {
             ${kv([
               ["Tree depth", `<span class="mono">level ${esc(String(c.backup.level || "—"))}</span>`],
               ["Interval", age(c.backup.interval)],
-              ["Merge ratio", c.backup.full_ratio ? `<span class="mono">${esc(String(c.backup.full_ratio))}</span> of current full` : "—"],
+              ["Keep", `<span class="mono">${esc(String(c.backup.keep || 30))}</span> incrementals`],
+              ["Merge ratio", c.backup.full_ratio ? `<span class="mono">${esc(String(c.backup.full_ratio))}</span> of the full` : "—"],
               ["Max tasks", `<span class="mono">${esc(String(c.backup.max_tasks || "—"))}</span>`],
               ["Binaries", `<span class="mono">${esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")}</span>`],
               ["Local images", `<span class="mono">${esc(c.backup.archive_dir || "—")}</span>`],

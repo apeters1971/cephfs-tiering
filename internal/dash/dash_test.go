@@ -361,7 +361,7 @@ func TestStartServesThePage(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	body, _ := io.ReadAll(res.Body)
-	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") || !strings.Contains(string(body), "Outstanding full") || !strings.Contains(string(body), "Failed backups") || !strings.Contains(string(body), "Incremental size") {
+	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") || !strings.Contains(string(body), "Outstanding full") || !strings.Contains(string(body), "Failed backups") || !strings.Contains(string(body), "Incremental size") || !strings.Contains(string(body), "Retention") {
 		t.Fatalf("page %s", body)
 	}
 	if !strings.Contains(string(body), `id="tier-toggle"`) || !strings.Contains(string(body), `id="backup-toggle"`) {
@@ -457,6 +457,40 @@ nats:
 	}
 	if !strings.Contains(rec.Body.String(), `"warm_disabled":true`) {
 		t.Fatalf("body %s", rec.Body.String())
+	}
+}
+
+func TestSnapshotPlotsRetention(t *testing.T) {
+	st := memstore.New()
+	failed := time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC).UnixNano()
+	putBackup(t, st, "home/a", backup.State{
+		Path: "/cern/home/a/alice",
+		Base: "full-2026-12-01_00-00-00",
+		Incrs: []backup.Snap{{
+			Name: "incr-2026-12-12_00-00-00", Ref: "full-2026-12-01_00-00-00",
+		}},
+		Incr: "incr-2026-12-15_00-00-00", IncrBytes: 0, IncrImage: 4096,
+		LastError: "unsquashfs failed", FailedAt: failed,
+	})
+	view, err := Snapshot(context.Background(), "gw-1", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Backup.Rows) != 1 || view.Backup.Rows[0] != "/cern/home/a/alice" {
+		t.Fatalf("rows %+v", view.Backup.Rows)
+	}
+	if view.Backup.IncrBytes != 4096 {
+		t.Fatalf("incremental bytes %d", view.Backup.IncrBytes)
+	}
+	got := map[string]int{}
+	for _, m := range view.Backup.Marks {
+		got[m.Kind]++
+		if m.Path != "/cern/home/a/alice" {
+			t.Fatalf("mark %+v", m)
+		}
+	}
+	if got["full"] != 1 || got["incremental"] != 2 || got["failed"] != 1 {
+		t.Fatalf("marks %+v", view.Backup.Marks)
 	}
 }
 

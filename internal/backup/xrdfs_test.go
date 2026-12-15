@@ -56,7 +56,7 @@ func TestRemoveTreeDeletesOnlyTheLeftover(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range names {
-		if !Leftover(name, "full-2026-12-07_12-00-00", "") {
+		if !Leftover(name, map[string]bool{"full-2026-12-07_12-00-00": true}) {
 			continue
 		}
 		if _, err := x.RemoveTree(context.Background(), JoinRoot(root, name)); err != nil {

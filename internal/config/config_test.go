@@ -207,6 +207,24 @@ func TestRemoteArchiveDirNeedsNoLocalDirectory(t *testing.T) {
 	}
 }
 
+func TestBackupDefaultsKeepThirtyDaysAndMergeAtAFifth(t *testing.T) {
+	cfg := Config{
+		NodeID: "gw-1", Mount: t.TempDir(), ColdPool: "cold",
+		Backup: BackupConfig{
+			Enabled:    true,
+			ArchiveDir: t.TempDir(),
+			ZipPrefix:  "root://eos:1094//tape",
+		},
+	}
+	cfg.ApplyDefaults()
+	if cfg.Backup.Keep != 30 || cfg.Backup.FullRatio != 0.2 {
+		t.Fatalf("backup %+v", cfg.Backup)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func unmarshalConfig(t *testing.T, y string) Config {
 	t.Helper()
 	var cfg Config

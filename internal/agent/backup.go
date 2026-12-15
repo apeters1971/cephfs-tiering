@@ -146,6 +146,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			st.NextRun = time.Now().Add(backupRetry).UnixNano()
 			if ctx.Err() == nil {
 				st.LastError = msg
+				st.FailedAt = time.Now().UnixNano()
 			}
 			err = a.putTree(ctx, key, st, &rev)
 			mu.Unlock()
@@ -160,6 +161,13 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		st.Owner = a.id
 		st.Path = tree
 		st.LastError = ""
+		st.FailedAt = 0
+		// The SquashFS image can push an incremental over the merge ratio.
+		// Measure it before deciding whether to keep the incremental.
+		if !st.PendingMerge && before != "" && st.Incr != "" {
+			a.fillImages(ctx, req.Prefix, &st, true)
+			drop = append(drop, backup.Place(&st, a.cfg.Backup.Keep, req.Ratio)...)
+		}
 		if st.PendingMerge && !pending {
 			st.BusyUntil = time.Now().Add(2 * time.Minute).UnixNano()
 			st.NextRun = 0
@@ -186,8 +194,9 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 			a.log.Error("backup state", "path", rel, "err", err)
 			return
 		}
+		kept := backup.Names(st)
 		for _, name := range drop {
-			if unsafeArchive(name) {
+			if unsafeArchive(name) || kept[name] {
 				continue
 			}
 			if strings.HasPrefix(req.Prefix, "root://") || strings.HasPrefix(req.Zip, "root://") {
@@ -288,6 +297,18 @@ func (a *Agent) fillImages(ctx context.Context, prefix string, st *backup.State,
 		st.IncrImage = n
 		changed = true
 	}
+	for i := range st.Incrs {
+		if n, ok := a.imageSize(ctx, prefix, st.Incrs[i].Name, st.Incrs[i].Image, force); ok {
+			st.Incrs[i].Image = n
+			changed = true
+		}
+	}
+	for i := range st.Gens {
+		if n, ok := a.imageSize(ctx, prefix, st.Gens[i].Name, st.Gens[i].Image, force); ok {
+			st.Gens[i].Image = n
+			changed = true
+		}
+	}
 	return changed
 }
 
@@ -369,7 +390,7 @@ func (a *Agent) removeInterrupted(ctx context.Context, rel string, st backup.Sta
 	if backup.Remote(prefix) {
 		return
 	}
-	names, err := backup.Interrupted(prefix, st.Base, st.Incr)
+	names, err := backup.Interrupted(prefix, backup.Names(st))
 	if err != nil {
 		a.log.Warn("backup cleanup", "path", rel, "err", err)
 		return
@@ -390,6 +411,7 @@ func (a *Agent) removeInterrupted(ctx context.Context, rel string, st backup.Sta
 // SquashFS prefix and the matching ZIP prefix. The recorded full and
 // incremental are left in place.
 func (a *Agent) removeRootLeftovers(ctx context.Context, rel string, st backup.State) {
+	keep := backup.Names(st)
 	for _, root := range a.rootArchives(rel) {
 		names, err := a.xrdfs.List(ctx, root)
 		if err != nil {
@@ -399,7 +421,7 @@ func (a *Agent) removeRootLeftovers(ctx context.Context, rel string, st backup.S
 			continue
 		}
 		for _, name := range names {
-			if !backup.Leftover(name, st.Base, st.Incr) {
+			if !backup.Leftover(name, keep) {
 				continue
 			}
 			a.removeRootArchive(ctx, rel, name)

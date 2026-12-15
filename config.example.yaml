@@ -127,11 +127,15 @@ archive:
 # location on every gateway.
 # archive_dir may be on a CephFS mount when that directory already contains
 # an empty .nobackup file. hpack then skips it, and so does this process.
+# keep is how many daily incrementals to retain. full_ratio merges into a
+# new full when an incremental's image plus ZIP payload exceeds that
+# fraction of the full. 0.2 is a fifth.
 backup:
   enabled: false
   level: 2
   interval: 24h
-  full_ratio: 0.5
+  full_ratio: 0.2
+  keep: 30
   max_tasks: 1
   bin: hpack
   merge_bin: hmerge

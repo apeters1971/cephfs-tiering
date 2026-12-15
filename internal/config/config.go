@@ -22,12 +22,14 @@ import (
 // root:// or s3:// prefix. A URI is passed to hpack and hmerge with --remote.
 // ZIP volumes go to ZipPrefix on CTA. Incrementals reference the current
 // full in ArchiveDir, so any gateway that can read that location can run
-// the next one. FullRatio is the fraction of that full's uncompressed bytes
-// above which hmerge builds a new full. 0.5 means half.
+// the next one. Keep is how many incrementals are retained. FullRatio is the
+// fraction of that full's SquashFS image plus ZIP payload above which hmerge
+// builds a new full. 0.2 means a fifth.
 type BackupConfig struct {
 	Enabled    bool     `yaml:"enabled"`
 	Level      int      `yaml:"level"`
 	Interval   Duration `yaml:"interval"`
+	Keep       int      `yaml:"keep"`
 	FullRatio  float64  `yaml:"full_ratio"`
 	MaxTasks   int      `yaml:"max_tasks"`
 	Bin        string   `yaml:"bin"`
@@ -392,7 +394,10 @@ func (c *Config) ApplyDefaults() {
 		c.Backup.Interval = Duration(24 * time.Hour)
 	}
 	if c.Backup.FullRatio == 0 {
-		c.Backup.FullRatio = 0.5
+		c.Backup.FullRatio = 0.2
+	}
+	if c.Backup.Keep == 0 {
+		c.Backup.Keep = 30
 	}
 	if c.Backup.MaxTasks == 0 {
 		c.Backup.MaxTasks = 1
@@ -582,6 +587,9 @@ func (c Config) Validate() error {
 		}
 		if c.Backup.FullRatio <= 0 || c.Backup.FullRatio > 1 {
 			return fmt.Errorf("backup.full_ratio must be in (0, 1]")
+		}
+		if c.Backup.Keep < 1 {
+			return fmt.Errorf("backup.keep must be at least 1")
 		}
 		if c.Backup.MaxTasks < 1 {
 			return fmt.Errorf("backup.max_tasks must be at least 1")

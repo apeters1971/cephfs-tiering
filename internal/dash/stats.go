@@ -126,8 +126,19 @@ type Backups struct {
 	Files       int64           `json:"files"`
 	SquashFiles int64           `json:"squash_files"`
 	ZipFiles    int64           `json:"zip_files"`
+	Keep        int             `json:"keep"`
+	Rows        []string        `json:"rows,omitempty"`
+	Marks       []BackupMark    `json:"marks,omitempty"`
 	Active      []RunningBackup `json:"active"`
 	Failures    []FailedBackup  `json:"failures"`
+}
+
+// BackupMark is one archive or failed attempt on the retention map.
+// At is unix seconds. Kind is full, incremental, or failed.
+type BackupMark struct {
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+	At   int64  `json:"at"`
 }
 
 // ControlStatus is the cluster pause, the same document on every gateway.
@@ -299,23 +310,25 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 			continue
 		}
 		view.Backup.Trees++
+		view.Backup.Rows = append(view.Backup.Rows, st.Path)
+		view.Backup.Marks = append(view.Backup.Marks, backupMarks(st)...)
 		if st.Base != "" {
 			view.Backup.Full++
 			view.Backup.FullBytes += st.BaseBytes
 		}
-		if st.Incr != "" {
+		for _, g := range st.Gens {
+			if g.Bytes > 0 {
+				view.Backup.FullBytes += g.Bytes
+			}
+		}
+		if st.Incr != "" || len(st.Incrs) > 0 {
 			view.Backup.Incr++
-			view.Backup.IncrBytes += backup.IncrementalSize(st)
+			view.Backup.IncrBytes += backup.IncrementalTotal(st)
 		}
 		if st.TreeBytes > 0 {
 			view.Backup.TreeBytes += st.TreeBytes
 		}
-		if st.BaseCompressed > 0 {
-			view.Backup.BackupBytes += st.BaseCompressed
-		}
-		if st.IncrCompressed > 0 {
-			view.Backup.BackupBytes += st.IncrCompressed
-		}
+		view.Backup.BackupBytes += backup.StoredCompressed(st)
 		view.Backup.Files += positiveCount(st.BaseFiles) + positiveCount(st.IncrFiles)
 		view.Backup.SquashFiles += positiveCount(st.BaseSquash) + positiveCount(st.IncrSquash)
 		view.Backup.ZipFiles += positiveCount(st.BaseZipFiles) + positiveCount(st.IncrZipFiles)
@@ -349,7 +362,35 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		view.Backup.Active = view.Backup.Active[:12]
 	}
 	sort.Slice(view.Backup.Failures, func(i, j int) bool { return view.Backup.Failures[i].Path < view.Backup.Failures[j].Path })
+	sort.Strings(view.Backup.Rows)
 	return view, nil
+}
+
+func backupMarks(st backup.State) []BackupMark {
+	var out []BackupMark
+	add := func(name, kind string) {
+		when, ok := backup.When(name)
+		if !ok {
+			return
+		}
+		out = append(out, BackupMark{Path: st.Path, Kind: kind, At: when.Unix()})
+	}
+	add(st.Base, "full")
+	for _, g := range st.Gens {
+		add(g.Name, "full")
+	}
+	seen := map[string]bool{}
+	for _, s := range st.Incrs {
+		add(s.Name, "incremental")
+		seen[s.Name] = true
+	}
+	if st.Incr != "" && !seen[st.Incr] {
+		add(st.Incr, "incremental")
+	}
+	if st.LastError != "" && st.FailedAt > 0 {
+		out = append(out, BackupMark{Path: st.Path, Kind: "failed", At: st.FailedAt / int64(time.Second)})
+	}
+	return out
 }
 
 func addQueue(q *Queue, rec record.File) {

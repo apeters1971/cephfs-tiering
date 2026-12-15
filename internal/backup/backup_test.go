@@ -81,14 +81,17 @@ func TestInterruptedKeepsTheRecordedImages(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "not-an-archive"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Interrupted(dir, "full-2026-12-07_12-00-00", "incr-2026-12-07_13-00-00")
+	got, err := Interrupted(dir, map[string]bool{
+		"full-2026-12-07_12-00-00": true,
+		"incr-2026-12-07_13-00-00": true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 2 || got[0] != "full-2026-12-08_12-00-00" || got[1] != "merge-2026-12-08_12-00-01" {
 		t.Fatalf("interrupted %v", got)
 	}
-	if _, err := Interrupted(filepath.Join(dir, "missing"), "", ""); err != nil {
+	if _, err := Interrupted(filepath.Join(dir, "missing"), nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -374,6 +377,71 @@ func archiveOf(argv []string) (name, dir string) {
 		return argv[6], argv[5]
 	}
 	return argv[3], argv[2]
+}
+
+func TestPlaceKeepsThirtyAndMergesALargeImage(t *testing.T) {
+	st := State{Base: "full-2026-12-01_00-00-00", BaseBytes: 100, BaseImage: 100}
+	for i := 0; i < 31; i++ {
+		st.Incr = "incr-2026-12-01_" + strconv.Itoa(i)
+		st.IncrBytes = 10
+		st.IncrImage = 10
+		st.PendingMerge = false
+		drop := Place(&st, 30, 0.2)
+		if st.PendingMerge || len(drop) > 0 && i < 30 {
+			t.Fatalf("day %d pending %v drop %v", i, st.PendingMerge, drop)
+		}
+	}
+	if len(st.Incrs) != 30 || st.Incrs[0].Name != "incr-2026-12-01_1" || st.Incrs[29].Name != "incr-2026-12-01_30" {
+		t.Fatalf("ring %d %+v", len(st.Incrs), st.Incrs)
+	}
+	st.Incr = "incr-fat"
+	st.IncrBytes = 0
+	st.IncrImage = 50
+	if drop := Place(&st, 30, 0.2); len(drop) != 0 || !st.PendingMerge || len(st.Incrs) != 30 {
+		t.Fatalf("fat pending %v drop %v ring %d", st.PendingMerge, drop, len(st.Incrs))
+	}
+}
+
+func TestMergeKeepsAFullNamedByAnOlderIncremental(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	req := Request{
+		Bin: "hpack", MergeBin: "hmerge", Source: "/data", Prefix: dir,
+		Zip: "root://eos:1094//tape/hpack", Ratio: 0.2, Now: now,
+	}
+	run := &script{bytes: map[string]int64{"merge-2026-12-15_12-00-00": 200}}
+	st := State{
+		Base: "full-2026-12-01_00-00-00", BaseBytes: 100,
+		Incr: "incr-2026-12-15_00-00-00", IncrBytes: 80, PendingMerge: true,
+		Incrs: []Snap{{Name: "incr-2026-12-14_00-00-00", Ref: "full-2026-12-01_00-00-00", Bytes: 10}},
+	}
+	got, drop, err := Execute(context.Background(), run, st, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Base != "merge-2026-12-15_12-00-00" || got.PendingMerge || got.Incr != "" {
+		t.Fatalf("merged %+v", got)
+	}
+	if len(got.Gens) != 1 || got.Gens[0].Name != "full-2026-12-01_00-00-00" {
+		t.Fatalf("gens %+v", got.Gens)
+	}
+	if len(got.Incrs) != 1 || got.Incrs[0].Name != "incr-2026-12-14_00-00-00" {
+		t.Fatalf("incrs %+v", got.Incrs)
+	}
+	if len(drop) != 1 || drop[0] != "incr-2026-12-15_00-00-00" {
+		t.Fatalf("drop %v", drop)
+	}
+	aged := got
+	aged.Incr = "incr-2026-12-16_00-00-00"
+	aged.IncrBytes = 5
+	aged.BaseBytes = 200
+	drop = Place(&aged, 1, 0.2)
+	if len(aged.Incrs) != 1 || aged.Incrs[0].Name != "incr-2026-12-16_00-00-00" || len(aged.Gens) != 0 {
+		t.Fatalf("after trim %+v", aged)
+	}
+	if len(drop) != 2 || drop[0] != "incr-2026-12-14_00-00-00" || drop[1] != "full-2026-12-01_00-00-00" {
+		t.Fatalf("aged drop %v", drop)
+	}
 }
 
 func TestLocalImageIsTheSquashfsFile(t *testing.T) {

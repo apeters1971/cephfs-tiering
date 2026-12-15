@@ -3,9 +3,11 @@
 // root:// or s3:// prefix. A URI is passed to hpack and hmerge with --remote.
 // ZIP volumes go to CTA through an XRootD prefix. Incrementals always
 // reference the current full archive in archive_dir, so a later run can
-// continue on any gateway that can read that location. When an incremental's
-// uncompressed bytes exceed the configured fraction of that full, hmerge
-// replaces it with a new full.
+// continue on any gateway that can read that location. A tree keeps the
+// configured number of those incrementals. When an incremental's SquashFS
+// image plus its ZIP payload exceeds the configured fraction of that full,
+// hmerge replaces the full and the incremental is not retained. An older
+// full stays while a retained incremental still names it.
 package backup
 
 import (
@@ -27,9 +29,23 @@ import (
 	"cephfs-tiering/internal/fsys"
 )
 
+// Snap is one retained archive. Ref is the full an incremental was taken
+// against. A full snapshot leaves Ref empty.
+type Snap struct {
+	Name       string `json:"name"`
+	Ref        string `json:"ref,omitempty"`
+	Bytes      int64  `json:"bytes,omitempty"`
+	Compressed int64  `json:"compressed,omitempty"`
+	Image      int64  `json:"image,omitempty"`
+	Files      int64  `json:"files,omitempty"`
+	Squash     int64  `json:"squash,omitempty"`
+	ZipFiles   int64  `json:"zip_files,omitempty"`
+}
+
 // State is the KV record for one backup tree. Owner is the gateway that last
-// claimed it. The next run is hashed across the gateways that are live, and
-// the previous full and incremental stay in archive_dir.
+// claimed it. The next run is hashed across the gateways that are live.
+// Incrs is the retained incrementals, oldest first. Gens are earlier fulls
+// that one of those incrementals still names.
 type State struct {
 	Path      string `json:"path"`
 	Owner     string `json:"owner"`
@@ -63,7 +79,11 @@ type State struct {
 	PendingMerge bool  `json:"pending_merge,omitempty"`
 	NextRun      int64 `json:"next_run,omitempty"`
 	// LastError is the latest failed attempt. A later success clears it.
+	// FailedAt is the unix nano time of that attempt.
 	LastError string `json:"last_error,omitempty"`
+	FailedAt  int64  `json:"failed_at,omitempty"`
+	Incrs     []Snap `json:"incrs,omitempty"`
+	Gens      []Snap `json:"gens,omitempty"`
 }
 
 // Key is the KV name for a tree's relative path.
@@ -147,8 +167,10 @@ func Due(st State, now time.Time) bool {
 	return st.NextRun <= now.UnixNano()
 }
 
-// NeedsMerge reports that the incremental payload is larger than ratio times
+// NeedsMerge reports that the incremental size is larger than ratio times
 // the full it was based on. Ratio is a fraction, so 0.5 means half the full.
+// Both sizes are the SquashFS image plus the uncompressed ZIP payload.
+// The default ratio is 0.2, a fifth of the full.
 func NeedsMerge(incrBytes, baseBytes int64, ratio float64) bool {
 	if ratio <= 0 || baseBytes <= 0 || incrBytes <= 0 {
 		return false
@@ -209,11 +231,11 @@ func ArchiveName(kind string, now time.Time) string {
 }
 
 // Interrupted lists archive directories left by a failed or killed hpack or
-// hmerge. base and incr are the names recorded for the current images and are
-// kept. Any other full-, incr-, or merge- directory in dir is unfinished:
+// hmerge. keep is the set of archive names the record still references.
+// Any other full-, incr-, or merge- directory in dir is unfinished:
 // a completed run is recorded before its directory is kept. A remote prefix
 // has no local directory to scan.
-func Interrupted(dir, base, incr string) ([]string, error) {
+func Interrupted(dir string, keep map[string]bool) ([]string, error) {
 	if Remote(dir) {
 		return nil, nil
 	}
@@ -227,7 +249,7 @@ func Interrupted(dir, base, incr string) ([]string, error) {
 	var out []string
 	for _, e := range entries {
 		name := e.Name()
-		if !e.IsDir() || name == base || name == incr || !archiveDir(name) {
+		if !e.IsDir() || keep[name] || !archiveDir(name) {
 			continue
 		}
 		out = append(out, name)
@@ -241,9 +263,36 @@ func archiveDir(name string) bool {
 	return ok
 }
 
-// Leftover reports an archive directory that is not the recorded full or incremental.
-func Leftover(name, base, incr string) bool {
-	return archiveDir(name) && name != base && name != incr
+// Leftover reports an archive directory the record does not still reference.
+func Leftover(name string, keep map[string]bool) bool {
+	return archiveDir(name) && !keep[name]
+}
+
+// Names is every archive directory this record still needs.
+func Names(st State) map[string]bool {
+	keep := map[string]bool{}
+	if st.Base != "" {
+		keep[st.Base] = true
+	}
+	if st.Incr != "" {
+		keep[st.Incr] = true
+	}
+	for _, s := range st.Incrs {
+		if s.Name != "" {
+			keep[s.Name] = true
+		}
+	}
+	for _, s := range st.Gens {
+		if s.Name != "" {
+			keep[s.Name] = true
+		}
+	}
+	return keep
+}
+
+// When is the UTC time encoded in an archive directory name.
+func When(name string) (time.Time, bool) {
+	return archiveWhen(name)
 }
 
 func archiveWhen(name string) (time.Time, bool) {
@@ -268,7 +317,9 @@ type Request struct {
 	MinSize    int64
 	VolumeSize string
 	Ratio      float64
-	Now        time.Time
+	// Keep is how many incrementals a tree retains. Zero means 30.
+	Keep int
+	Now  time.Time
 	// Token is passed as --authz to hpack and hmerge. Empty omits the flag.
 	Token string
 	// Remote asks hpack and hmerge to stage the SquashFS image and upload it
@@ -342,7 +393,10 @@ func full(ctx context.Context, run Runner, st State, req Request) (State, []stri
 	st.IncrFiles = 0
 	st.IncrSquash = 0
 	st.IncrZipFiles = 0
+	st.Incrs = nil
+	st.Gens = nil
 	st.PendingMerge = false
+	st.FailedAt = 0
 	return st, nil, nil
 }
 
@@ -356,7 +410,7 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 	if err != nil {
 		return st, nil, err
 	}
-	prev := st.Incr
+	rememberIncremental(&st)
 	st.Incr = name
 	st.IncrBytes = sz.Uncompressed
 	st.IncrCompressed = recordedCompressed(sz)
@@ -364,15 +418,14 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 	st.IncrFiles = recordedCount(sz.HasFiles, sz.Files)
 	st.IncrSquash = recordedCount(sz.HasSquash, sz.Squash)
 	st.IncrZipFiles = recordedCount(sz.HasZipFiles, sz.ZipFiles)
-	if NeedsMerge(sz.Uncompressed, st.BaseBytes, req.Ratio) {
+	if n, ok := LocalImage(req.Prefix, name); ok {
+		st.IncrImage = n
+	}
+	if NeedsMerge(IncrementalSize(st), FullSize(st), req.Ratio) {
 		st.PendingMerge = true
 		return st, nil, nil
 	}
-	var drop []string
-	if prev != "" && prev != name {
-		drop = []string{prev}
-	}
-	return st, drop, nil
+	return st, nil, nil
 }
 
 func merge(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
@@ -385,7 +438,11 @@ func merge(ctx context.Context, run Runner, st State, req Request) (State, []str
 	if err != nil {
 		return st, nil, err
 	}
-	drop := []string{st.Base, st.Incr}
+	oldBase, fat := st.Base, st.Incr
+	old := Snap{
+		Name: oldBase, Bytes: st.BaseBytes, Compressed: st.BaseCompressed, Image: st.BaseImage,
+		Files: st.BaseFiles, Squash: st.BaseSquash, ZipFiles: st.BaseZipFiles,
+	}
 	uncompressed := sz.Uncompressed
 	compressed := recordedCompressed(sz)
 	if !sz.HasUncompressed {
@@ -420,7 +477,20 @@ func merge(ctx context.Context, run Runner, st State, req Request) (State, []str
 	st.IncrFiles = 0
 	st.IncrSquash = 0
 	st.IncrZipFiles = 0
+	st.Incrs = removeSnap(st.Incrs, fat)
 	st.PendingMerge = false
+	st.FailedAt = 0
+	var drop []string
+	if referenced(st.Incrs, oldBase) && oldBase != "" {
+		if snapIndex(st.Gens, oldBase) < 0 {
+			st.Gens = append(st.Gens, old)
+		}
+	} else if oldBase != "" {
+		drop = append(drop, oldBase)
+	}
+	if fat != "" {
+		drop = append(drop, fat)
+	}
 	return st, drop, nil
 }
 
@@ -662,4 +732,150 @@ func LocalImage(prefix, name string) (int64, bool) {
 		return info.Size(), true
 	}
 	return 0, false
+}
+
+// FullSize is the current full's SquashFS image plus its ZIP payload.
+func FullSize(st State) int64 {
+	return positive(st.BaseBytes) + positive(st.BaseImage)
+}
+
+// IncrementalTotal is the size of every retained incremental, plus a latest
+// incremental that has not been added to the ring yet.
+func IncrementalTotal(st State) int64 {
+	if len(st.Incrs) == 0 {
+		if st.Incr == "" {
+			return 0
+		}
+		return IncrementalSize(st)
+	}
+	var n int64
+	seen := false
+	for _, s := range st.Incrs {
+		n += positive(s.Bytes) + positive(s.Image)
+		if s.Name == st.Incr {
+			seen = true
+		}
+	}
+	if st.Incr != "" && !seen {
+		n += IncrementalSize(st)
+	}
+	return n
+}
+
+// StoredCompressed is the compressed ZIP bytes of every archive the record
+// still keeps.
+func StoredCompressed(st State) int64 {
+	n := positive(st.BaseCompressed)
+	for _, g := range st.Gens {
+		n += positive(g.Compressed)
+	}
+	if len(st.Incrs) == 0 {
+		return n + positive(st.IncrCompressed)
+	}
+	seen := false
+	for _, s := range st.Incrs {
+		n += positive(s.Compressed)
+		if s.Name == st.Incr {
+			seen = true
+		}
+	}
+	if st.Incr != "" && !seen {
+		n += positive(st.IncrCompressed)
+	}
+	return n
+}
+
+// Place keeps the latest incremental or marks it for a merge. keep is the
+// ring length; zero means 30. A size over ratio times the full is not added
+// to the ring. The returned names are archives the caller can delete after
+// the record is saved. Calling Place again with the same sizes is safe.
+func Place(st *State, keep int, ratio float64) []string {
+	if st == nil || st.PendingMerge || st.Incr == "" || st.Base == "" {
+		return nil
+	}
+	if keep < 1 {
+		keep = 30
+	}
+	if NeedsMerge(IncrementalSize(*st), FullSize(*st), ratio) {
+		st.Incrs = removeSnap(st.Incrs, st.Incr)
+		st.PendingMerge = true
+		return nil
+	}
+	snap := Snap{
+		Name: st.Incr, Ref: st.Base,
+		Bytes: st.IncrBytes, Compressed: st.IncrCompressed, Image: st.IncrImage,
+		Files: st.IncrFiles, Squash: st.IncrSquash, ZipFiles: st.IncrZipFiles,
+	}
+	if i := snapIndex(st.Incrs, st.Incr); i >= 0 {
+		st.Incrs[i] = snap
+	} else {
+		st.Incrs = append(st.Incrs, snap)
+	}
+	var drop []string
+	for len(st.Incrs) > keep {
+		drop = append(drop, st.Incrs[0].Name)
+		st.Incrs = st.Incrs[1:]
+	}
+	return append(drop, releaseGens(st)...)
+}
+
+func rememberIncremental(st *State) {
+	if st.Incr == "" || snapIndex(st.Incrs, st.Incr) >= 0 {
+		return
+	}
+	st.Incrs = append(st.Incrs, Snap{
+		Name: st.Incr, Ref: st.Base,
+		Bytes: st.IncrBytes, Compressed: st.IncrCompressed, Image: st.IncrImage,
+		Files: st.IncrFiles, Squash: st.IncrSquash, ZipFiles: st.IncrZipFiles,
+	})
+}
+
+func releaseGens(st *State) []string {
+	var drop []string
+	var keep []Snap
+	for _, g := range st.Gens {
+		if g.Name != "" && referenced(st.Incrs, g.Name) {
+			keep = append(keep, g)
+			continue
+		}
+		if g.Name != "" {
+			drop = append(drop, g.Name)
+		}
+	}
+	st.Gens = keep
+	return drop
+}
+
+func referenced(incrs []Snap, full string) bool {
+	if full == "" {
+		return false
+	}
+	for _, s := range incrs {
+		if s.Ref == full {
+			return true
+		}
+	}
+	return false
+}
+
+func snapIndex(snaps []Snap, name string) int {
+	for i, s := range snaps {
+		if s.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func removeSnap(snaps []Snap, name string) []Snap {
+	if name == "" {
+		return snaps
+	}
+	out := snaps[:0]
+	for _, s := range snaps {
+		if s.Name != name {
+			out = append(out, s)
+		}
+	}
+	return out
 }

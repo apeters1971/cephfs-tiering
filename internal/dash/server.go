@@ -145,6 +145,10 @@ func (h *handler) stats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	view.Backup.Keep = h.cfg.Backup.Keep
+	if view.Backup.Keep < 1 {
+		view.Backup.Keep = 30
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(view)
