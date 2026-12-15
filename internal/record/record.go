@@ -60,8 +60,12 @@ type File struct {
 	RecallTo string `json:"recall_to,omitempty"`
 	// Recalled stays set after a tape recall completes, so the dashboard
 	// can count that file apart from a pool migration.
-	Recalled    bool   `json:"recalled,omitempty"`
-	Force       bool   `json:"force,omitempty"`
+	Recalled bool `json:"recalled,omitempty"`
+	Force    bool `json:"force,omitempty"`
+	// Manual is set by migrate, enqueue, and a user archive xattr.
+	// A cluster pause still claims these records. The close path, the
+	// offline policy, and policy.archive leave it unset.
+	Manual      bool   `json:"manual,omitempty"`
 	Owner       string `json:"owner,omitempty"`
 	Fence       string `json:"fence,omitempty"`
 	LeaseUntil  int64  `json:"lease_until,omitempty"`

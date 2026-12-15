@@ -259,6 +259,29 @@
     transition: border-color 120ms, background 120ms;
   }
   .icon-btn:hover { background: var(--surface-2); border-color: var(--line-2); color: var(--ink); }
+  .icon-btn:disabled { opacity: 0.55; cursor: default; }
+
+  .cluster-ctrl {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .switch-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .switch-card.paused { border-color: var(--amber-bd); background: var(--amber-bg); }
+  .switch-name { font-weight: 650; font-size: 14px; }
+  .switch-hint { font-size: 12.5px; color: var(--muted); margin-top: 2px; max-width: 46em; }
+  .switch-meta { font-size: 12.5px; color: var(--ink-2); margin-top: 6px; }
 
   /* Layout */
   main {
@@ -605,6 +628,7 @@
     .kpis, .kpis.six { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .queue-hops { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid-2 { grid-template-columns: 1fr; }
+    .cluster-ctrl { grid-template-columns: 1fr; }
     .topbar-inner { padding: 10px 16px; }
     main { padding: 16px 16px 40px; }
   }
@@ -680,6 +704,25 @@
 
 <main>
   <div id="conn-err" class="banner err" style="display:none; margin-bottom:16px"></div>
+
+  <div class="cluster-ctrl" id="cluster-ctrl">
+    <div class="switch-card" id="tier-card">
+      <div>
+        <div class="switch-name">Tier transitions</div>
+        <div class="switch-hint">Close path, offline walk, reconcile, fullness, and the archive policy stop. Recalls and manual migrate keep running. A copy already in progress finishes.</div>
+        <div class="switch-meta" id="tier-meta">Loading…</div>
+      </div>
+      <button class="icon-btn" id="tier-toggle" type="button" disabled>Pause</button>
+    </div>
+    <div class="switch-card" id="backup-card">
+      <div>
+        <div class="switch-name">Backup</div>
+        <div class="switch-hint">Stops scheduling new trees on every gateway. The schedule in the configuration file stays as it is. A tree that has started finishes.</div>
+        <div class="switch-meta" id="backup-meta">Loading…</div>
+      </div>
+      <button class="icon-btn" id="backup-toggle" type="button" disabled>Pause</button>
+    </div>
+  </div>
 
   <!-- OVERVIEW -->
   <section class="view active" id="view-overview">
@@ -825,8 +868,11 @@
   <!-- BACKUP -->
   <section class="view" id="view-backup">
     <div class="stack">
+      <div id="bk-paused-banner" class="banner warn" style="display:none">
+        <span id="bk-paused-text"></span>
+      </div>
       <div id="bk-disabled-banner" class="banner warn" style="display:none">
-        <span>Scheduled HPACK backups are currently turned <strong>off</strong> in this gateway's configuration.</span>
+        <span>Scheduled HPACK backups are turned <strong>off</strong> in this gateway's configuration. The cluster pause is separate from that switch.</span>
         <button class="icon-btn" type="button" onclick="setTab('config')">View configuration</button>
       </div>
 
@@ -852,14 +898,29 @@
           <div class="kpi-sub" id="merging">waiting to merge</div>
         </div>
         <div class="kpi violet">
-          <div class="kpi-label">Full volume</div>
-          <div class="kpi-val" id="full-bytes">–</div>
-          <div class="kpi-sub" id="full-n">full archives</div>
+          <div class="kpi-label">Logical size</div>
+          <div class="kpi-val" id="tree-bytes">–</div>
+          <div class="kpi-sub" id="tree-bytes-s">ceph.dir.rbytes</div>
         </div>
         <div class="kpi amber">
-          <div class="kpi-label">Incremental volume</div>
+          <div class="kpi-label">Stored size</div>
+          <div class="kpi-val" id="stored-bytes">–</div>
+          <div class="kpi-sub" id="stored-s">compressed in archive.json</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Full payload</div>
+          <div class="kpi-val" id="full-bytes">–</div>
+          <div class="kpi-sub" id="full-n">uncompressed ZIP payload</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Incremental payload</div>
           <div class="kpi-val" id="incr-bytes">–</div>
-          <div class="kpi-sub" id="incr-n">incrementals kept</div>
+          <div class="kpi-sub" id="incr-n">uncompressed, kept beside the full</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Files</div>
+          <div class="kpi-val" id="bk-files">–</div>
+          <div class="kpi-sub" id="bk-files-s">SquashFS and ZIP</div>
         </div>
       </div>
 
@@ -879,6 +940,7 @@
               <span class="legend-item"><span class="dot" style="background:var(--green)"></span>Full</span>
               <span class="legend-item"><span class="dot" style="background:var(--blue)"></span>Incremental</span>
               <span class="legend-item"><span class="dot" style="background:var(--violet)"></span>Merge</span>
+              <span class="legend-item"><span class="dot" style="background:var(--red)"></span>Failed</span>
             </div>
             <div>24h rolling window</div>
           </div>
@@ -897,8 +959,8 @@
         <div class="panel-body flush" id="bk-running-body">
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
-              <tbody id="active"><tr class="empty-row"><td colspan="3">Nothing is running.</td></tr></tbody>
+              <thead><tr><th>Tree</th><th>Kind</th><th>Progress</th><th>Gateway</th></tr></thead>
+              <tbody id="active"><tr class="empty-row"><td colspan="4">Nothing is running.</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -932,8 +994,25 @@
 const fmt = new Intl.NumberFormat();
 let lastStats = null;
 let lastCfg = null;
+let lastControl = {};
+let controlBusy = false;
 let tierMetric = "files";
 
+function since(sec) {
+  if (!sec) return "";
+  let s = Math.floor(Date.now() / 1000 - sec);
+  if (s < 0) s = 0;
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.floor(m / 60);
+  return h + "h " + (m % 60) + "m";
+}
+function backupProgress(r) {
+  const status = r.progress || "starting";
+  const age = since(r.started);
+  return age ? status + " · " + age : status;
+}
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -1596,21 +1675,31 @@ function renderTierChart(points) {
   });
 }
 
+function compressionRatio(logical, stored) {
+  if (!logical || !stored || stored <= 0) return "";
+  let text = (logical / stored).toFixed(1);
+  if (text.endsWith(".0")) text = text.slice(0, -2);
+  return "1:" + text;
+}
+
 function renderBackupChart(points) {
   const total = points.reduce((n, p) => n + (p.ok || 0), 0);
+  const failed = points.reduce((n, p) => n + (p.fail || 0), 0);
   const vol = points.reduce((n, p) => n + (p.bytes || 0), 0);
   document.getElementById("bk-note").textContent =
-    `${fmt.format(total)} backups finished · ${bytes(vol)} archived in the last 24h`;
+    `${fmt.format(total)} backups finished · ${fmt.format(failed)} failed · ${bytes(vol)} archived in the last 24h`;
   const series = [
     { color: "var(--green)", val: p => p.full || 0 },
     { color: "var(--blue)", val: p => p.incr || (p.ok && !p.full && !p.merge ? p.ok : 0) },
-    { color: "var(--violet)", val: p => p.merge || 0 }
+    { color: "var(--violet)", val: p => p.merge || 0 },
+    { color: "var(--red)", val: p => p.fail || 0 }
   ];
   drawChart("bk-chart", points, series, {
     isBytes: false,
     emptyText: "No backups recorded in the last 24 hours",
     tip: p => `<div class="tt-title">${shortClock(p.at)} – ${shortClock(p.at + 900)}</div>` +
       `<div class="tt-row"><span>Full / Incr / Merge</span><strong>${fmt.format(p.full || 0)} / ${fmt.format(p.incr || 0)} / ${fmt.format(p.merge || 0)}</strong></div>` +
+      `<div class="tt-row"><span>Failed</span><strong>${fmt.format(p.fail || 0)}</strong></div>` +
       `<div class="tt-row"><span>Volume</span><strong>${bytes(p.bytes || 0)}</strong></div>`
   });
 }
@@ -1642,10 +1731,22 @@ function paintBackup(s) {
   document.getElementById("trees-s").textContent = fmt.format(b.full || 0) + " with a full archive";
   document.getElementById("bk-running").textContent = fmt.format(b.running || 0);
   document.getElementById("merging").textContent = fmt.format(b.merging || 0) + " waiting to merge";
+  document.getElementById("tree-bytes").textContent = bytes(b.tree_bytes || 0);
+  document.getElementById("tree-bytes-s").textContent = "ceph.dir.rbytes";
+  const ratio = compressionRatio(b.tree_bytes, b.backup_bytes);
+  document.getElementById("stored-bytes").textContent = bytes(b.backup_bytes || 0);
+  document.getElementById("stored-s").textContent = ratio ? ratio + " · compressed" : "compressed in archive.json";
   document.getElementById("full-bytes").textContent = bytes(b.full_bytes);
-  document.getElementById("full-n").textContent = fmt.format(b.full || 0) + " full archives";
+  document.getElementById("full-n").textContent = fmt.format(b.full || 0) + " uncompressed ZIP payloads";
   document.getElementById("incr-bytes").textContent = bytes(b.incremental_bytes);
-  document.getElementById("incr-n").textContent = fmt.format(b.incremental || 0) + " incrementals kept";
+  document.getElementById("incr-n").textContent = fmt.format(b.incremental || 0) + " uncompressed";
+  const squashN = b.squash_files || 0;
+  const zipN = b.zip_files || 0;
+  const fileN = b.files || (squashN + zipN);
+  document.getElementById("bk-files").textContent = fmt.format(fileN);
+  document.getElementById("bk-files-s").textContent = (squashN || zipN)
+    ? `${fmt.format(squashN)} SquashFS · ${fmt.format(zipN)} ZIP`
+    : "inlined and truncated";
   const tabBk = document.getElementById("tab-bk");
   tabBk.style.display = b.running > 0 ? "" : "none";
   tabBk.textContent = fmt.format(b.running || 0);
@@ -1676,9 +1777,10 @@ function paintBackup(s) {
     ? bkRows.map(r => `<tr>
         <td class="path-cell">${esc(r.path)}</td>
         <td>${bkKindPill(r.kind)}</td>
+        <td>${esc(backupProgress(r))}</td>
         <td class="mono nowrap">${esc(r.owner || "—")}</td>
       </tr>`).join("")
-    : `<tr class="empty-row"><td colspan="3">Nothing is running.</td></tr>`;
+    : `<tr class="empty-row"><td colspan="4">Nothing is running.</td></tr>`;
   document.getElementById("bk-failures").innerHTML = fails.length
     ? fails.map(r => `<tr>
         <td class="path-cell">${esc(r.path)}</td>
@@ -1703,6 +1805,7 @@ async function tick() {
     const s = await res.json();
     lastStats = s;
     errBox.style.display = "none";
+    renderControl(s.control);
 
     document.getElementById("node-tag").textContent = s.node || "gateway";
     if (lastCfg && lastCfg.version) document.getElementById("version-tag").textContent = lastCfg.version;
@@ -1907,6 +2010,7 @@ function renderConfig(c) {
               ["Binaries", `<span class="mono">${esc([c.backup.bin, c.backup.merge_bin].filter(Boolean).join(", ") || "—")}</span>`],
               ["Local images", `<span class="mono">${esc(c.backup.archive_dir || "—")}</span>`],
               ["ZIP prefix", `<span class="mono">${esc(c.backup.zip_prefix || "—")}</span>`],
+              ["ZIP volume", `<span class="mono">${esc(c.backup.volume_size || "10G")}</span>`],
               ["Storage token", c.backup.token_set ? `<span class="pill on">configured</span>` : `<span style="color:var(--muted)">not set</span>`],
               ["Inline below", `<span class="mono">${bytes(c.backup.min_size)}</span>`]
             ])}
@@ -1972,6 +2076,81 @@ async function loadConfig() {
     renderConfig(await res.json());
   } catch (_) {}
 }
+
+function relTime(iso) {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (!t) return "";
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 45) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+
+function controlMeta(paused, by, at) {
+  const when = relTime(at);
+  if (!by) return paused ? "Paused on every gateway" : "Running on every gateway";
+  if (paused) return "Paused by " + by + (when ? " · " + when : "");
+  return "Running · resumed by " + by + (when ? " · " + when : "");
+}
+
+function renderControl(c) {
+  c = c || {};
+  lastControl = c;
+  const tier = !!c.tier_paused;
+  const bk = !!c.backup_paused;
+  document.getElementById("tier-card").className = "switch-card" + (tier ? " paused" : "");
+  document.getElementById("backup-card").className = "switch-card" + (bk ? " paused" : "");
+  document.getElementById("tier-meta").textContent = controlMeta(tier, c.tier_by, c.tier_at);
+  document.getElementById("backup-meta").textContent = controlMeta(bk, c.backup_by, c.backup_at);
+  const tierBtn = document.getElementById("tier-toggle");
+  const bkBtn = document.getElementById("backup-toggle");
+  tierBtn.textContent = tier ? "Resume" : "Pause";
+  bkBtn.textContent = bk ? "Resume" : "Pause";
+  tierBtn.disabled = controlBusy;
+  bkBtn.disabled = controlBusy;
+  const pausedBanner = document.getElementById("bk-paused-banner");
+  if (bk) {
+    pausedBanner.style.display = "flex";
+    const who = c.backup_by ? " by " + c.backup_by : "";
+    const when = c.backup_at ? " (" + relTime(c.backup_at) + ")" : "";
+    document.getElementById("bk-paused-text").textContent =
+      "Scheduled backups are paused on every gateway" + who + when + ". A tree that has already started will finish.";
+  } else {
+    pausedBanner.style.display = "none";
+  }
+}
+
+async function setControl(field, paused) {
+  const label = field === "tier_paused" ? "tier transitions" : "scheduled backups";
+  const verb = paused ? "Pause" : "Resume";
+  if (!confirm(verb + " " + label + " on every gateway?")) return;
+  controlBusy = true;
+  renderControl(lastControl);
+  try {
+    const res = await fetch("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: paused })
+    });
+    if (!res.ok) throw new Error((await res.text()) || ("HTTP " + res.status));
+    renderControl(await res.json());
+    tick();
+  } catch (err) {
+    alert("Could not update cluster control: " + err.message);
+  } finally {
+    controlBusy = false;
+    renderControl(lastControl);
+  }
+}
+
+document.getElementById("tier-toggle").addEventListener("click", () => {
+  setControl("tier_paused", !lastControl.tier_paused);
+});
+document.getElementById("backup-toggle").addEventListener("click", () => {
+  setControl("backup_paused", !lastControl.backup_paused);
+});
 
 document.getElementById("refresh-btn").addEventListener("click", () => { tick(); loadConfig(); });
 

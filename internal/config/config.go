@@ -13,14 +13,17 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"cephfs-tiering/internal/archive"
+	"cephfs-tiering/internal/backup"
 	"cephfs-tiering/internal/policy"
 )
 
 // BackupConfig runs hpack once per directory at Level under the mount.
-// SquashFS images stay in ArchiveDir on the gateway. ZIP volumes go to
-// ZipPrefix on CTA. Incrementals reference the current full. FullRatio is
-// the fraction of that full's uncompressed bytes above which hmerge builds
-// a new full. 0.5 means half.
+// SquashFS images stay in ArchiveDir, which is a local directory or a
+// root:// or s3:// prefix. A URI is passed to hpack and hmerge with --remote.
+// ZIP volumes go to ZipPrefix on CTA. Incrementals reference the current
+// full in ArchiveDir, so any gateway that can read that location can run
+// the next one. FullRatio is the fraction of that full's uncompressed bytes
+// above which hmerge builds a new full. 0.5 means half.
 type BackupConfig struct {
 	Enabled    bool     `yaml:"enabled"`
 	Level      int      `yaml:"level"`
@@ -31,7 +34,9 @@ type BackupConfig struct {
 	MergeBin   string   `yaml:"merge_bin"`
 	ArchiveDir string   `yaml:"archive_dir"`
 	ZipPrefix  string   `yaml:"zip_prefix"`
-	MinSize    int64    `yaml:"min_size"`
+	// VolumeSize is passed to hpack as --volume-size. Empty becomes 10G.
+	VolumeSize string `yaml:"volume_size"`
+	MinSize    int64  `yaml:"min_size"`
 	// Token is an optional cold-storage bearer. When set, hpack and hmerge
 	// are given --authz=<token>, which they append to each ZIP URL. It is
 	// not written into archive.json.
@@ -373,6 +378,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Backup.ArchiveDir == "" {
 		c.Backup.ArchiveDir = "/var/lib/cephfs-tiering/backup"
 	}
+	if strings.TrimSpace(c.Backup.VolumeSize) == "" {
+		c.Backup.VolumeSize = "10G"
+	}
 	c.dashboardDefaults()
 	if !c.Backup.Enabled {
 		return
@@ -581,8 +589,11 @@ func (c Config) Validate() error {
 		if c.Backup.MinSize < 0 {
 			return fmt.Errorf("backup.min_size must be >= 0")
 		}
-		if c.Backup.ArchiveDir == "" || !c.outsideVolumes(c.Backup.ArchiveDir) {
-			return fmt.Errorf("backup.archive_dir must be a local directory outside the mount")
+		if !validVolumeSize(c.Backup.VolumeSize) {
+			return fmt.Errorf("backup.volume_size must be a size such as 10G, 512M, or a byte count")
+		}
+		if err := c.archiveDir(); err != nil {
+			return err
 		}
 		if !strings.Contains(c.Backup.ZipPrefix, "://") {
 			return fmt.Errorf("backup.zip_prefix must be an XRootD URL")
@@ -677,6 +688,44 @@ func (c Config) Scratch(vol string) (temp, hold string) {
 	return filepath.Join(vol, ".tiering", "tmp"), filepath.Join(vol, ".tiering", "hold")
 }
 
+// archiveDir accepts a path outside every CephFS, or a root:// or s3://
+// prefix. A directory on a mount is accepted when it already contains
+// .nobackup, which tells hpack to skip it. The mount itself is not a
+// backup directory. A remote prefix is not cleaned: filepath.Clean would
+// collapse the double slash in root://.
+func (c Config) archiveDir() error {
+	dir := strings.TrimSpace(c.Backup.ArchiveDir)
+	if backup.Remote(dir) {
+		return nil
+	}
+	dir = filepath.Clean(dir)
+	if dir == "" || dir == "." {
+		return fmt.Errorf("backup.archive_dir must be outside the mount, or a directory on the mount that contains .nobackup")
+	}
+	if !c.outsideVolumes(dir) {
+		if c.volumeRoot(dir) {
+			return fmt.Errorf("backup.archive_dir must be a directory on the mount, not the mount itself")
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".nobackup")); err != nil {
+			return fmt.Errorf("backup.archive_dir on the mount must contain a .nobackup file")
+		}
+	}
+	return nil
+}
+
+func (c Config) volumeRoot(path string) bool {
+	path = filepath.Clean(path)
+	if c.Mount != "" && filepath.Clean(c.Mount) == path {
+		return true
+	}
+	for _, m := range c.Mounts {
+		if filepath.Clean(m.Path) == path {
+			return true
+		}
+	}
+	return false
+}
+
 func (c Config) outsideVolumes(path string) bool {
 	if c.Mount != "" && under(c.Mount, path) {
 		return false
@@ -709,6 +758,31 @@ func (c Config) ClientURL() string {
 		host = "127.0.0.1"
 	}
 	return fmt.Sprintf("nats://%s:%d", host, c.NATS.Port)
+}
+
+// validVolumeSize accepts the forms hpack parses for --volume-size:
+// a byte count, or a count with a K, M, G, or T suffix.
+func validVolumeSize(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 || (i < len(s) && i+1 != len(s)) {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	switch s[i] {
+	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't':
+		return true
+	default:
+		return false
+	}
 }
 
 func under(root, path string) bool {

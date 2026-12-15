@@ -1,7 +1,7 @@
 # Go 1.27 or newer must be on PATH. Enterprise Linux does not ship it.
 # The eBPF object is GPL-2.0-only: the kernel requires that license for the
 # helpers this probe calls. Userspace is shipped in the same package.
-%{!?pkgversion:%global pkgversion 0.1.17}
+%{!?pkgversion:%global pkgversion 0.1.26}
 %{!?pkgrelease:%global pkgrelease 1}
 %{!?_build_path:%global _build_path /usr/bin:/bin}
 # Go 1.25+ emits DWARF 5. debugedit on Rocky Linux 9 cannot read it, so the
@@ -70,8 +70,35 @@ install -D -m 0644 config.example.yaml %{buildroot}%{_sysconfdir}/cephfs-tiering
 %config(noreplace) %{_sysconfdir}/cephfs-tiering/config.yaml
 
 %changelog
-* Tue Dec 15 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.17-1
+* Tue Dec 15 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.26-1
 - Show trees still waiting for a full or an incremental, and list each failed backup with its error.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.25-1
+- Show how many backup files are in the SquashFS image and how many are in the ZIP.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.24-1
+- Remove leftover remote archives with xrdfs, and report ZIP volume count and size while a backup is running.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.23-1
+- Allow a remote SquashFS archive prefix, and show progress while a backup is running.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.22-1
+- Show logical and compressed backup sizes, and split ZIP volumes at 10G by default.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.21-1
+- Remove an archive directory left by a failed or interrupted backup.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.20-1
+- Schedule each backup on any live gateway, and keep the SquashFS image in archive_dir.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.19-1
+- Show failed backups in red on the dashboard backup chart.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.18-1
+- Allow backup images on a CephFS mount when the directory contains .nobackup.
+
+* Fri Dec 11 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.17-1
+- Pause tier transitions and backup from the dashboard or the CLI, on every gateway.
 
 * Wed Dec 09 2026 Andreas Joachim Peters <andreas.joachim.peters@cern.ch> - 0.1.16-1
 - Show queued files split by the tier they leave and the tier they join.

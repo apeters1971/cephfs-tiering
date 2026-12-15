@@ -119,6 +119,7 @@ func TestSeriesKeepsTheLatestBucket(t *testing.T) {
 	s.NoteTier(false, 2, true)
 	s.NoteBackup("full", 1000)
 	s.NoteBackup("incremental", 40)
+	s.NoteBackup("failed", 9)
 	tier := s.Tier()
 	last := tier[len(tier)-1]
 	if last.OK != 2 || last.Fail != 2 || last.Bytes != 108 {
@@ -129,7 +130,7 @@ func TestSeriesKeepsTheLatestBucket(t *testing.T) {
 	}
 	back := s.Backup()
 	got := back[len(back)-1]
-	if got.Full != 1 || got.Incr != 1 || got.Bytes != 1040 {
+	if got.Full != 1 || got.Incr != 1 || got.OK != 2 || got.Fail != 1 || got.Bytes != 1040 {
 		t.Fatalf("backup %+v", got)
 	}
 }
@@ -142,9 +143,14 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	putFile(t, st, record.File{Path: "/c", Dev: 1, Inode: 3, Size: 30, State: record.StateCold})
 	putFile(t, st, record.File{Path: "/e", Dev: 1, Inode: 5, Vol: 1, Size: 100, State: record.StatePromoted, Recalled: true})
 	putFile(t, st, record.File{Path: "/d", Dev: 1, Inode: 4, Size: 40, State: record.StateError, LastError: "pool full"})
+	started := time.Now().Add(-2 * time.Minute).UnixNano()
 	raw, _ := json.Marshal(backup.State{
-		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000,
-		Incr: "incr-1", IncrBytes: 400, BusyUntil: time.Now().Add(time.Minute).UnixNano(),
+		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000, BaseCompressed: 250,
+		BaseFiles: 10, BaseSquash: 7, BaseZipFiles: 3,
+		Incr: "incr-1", IncrBytes: 400, IncrCompressed: 40, TreeBytes: 5000,
+		IncrFiles: 4, IncrSquash: 1, IncrZipFiles: 3,
+		BusyUntil: time.Now().Add(time.Minute).UnixNano(),
+		Started:   started, Progress: "Squashfs: 12.5% 100/800 files",
 	})
 	if _, err := st.Create(ctx, backup.Key("home/a"), raw); err != nil {
 		t.Fatal(err)
@@ -184,10 +190,13 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if len(view.Tiering.Errors) != 1 || view.Tiering.Errors[0].Path != "/d" || view.Tiering.Errors[0].Error != "pool full" {
 		t.Fatalf("tier errors %+v", view.Tiering.Errors)
 	}
-	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 {
+	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 || view.Backup.TreeBytes != 5000 || view.Backup.BackupBytes != 290 {
 		t.Fatalf("backup %+v", view.Backup)
 	}
-	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" {
+	if view.Backup.Files != 14 || view.Backup.SquashFiles != 8 || view.Backup.ZipFiles != 6 {
+		t.Fatalf("files %+v", view.Backup)
+	}
+	if len(view.Backup.Active) != 1 || view.Backup.Active[0].Kind != "incremental" || view.Backup.Active[0].Progress != "Squashfs: 12.5% 100/800 files" || view.Backup.Active[0].Started != started/int64(time.Second) {
 		t.Fatalf("active %+v", view.Backup.Active)
 	}
 	if view.Gateways != 1 || len(view.GatewayList) != 1 || !view.GatewayList[0].Self || !view.GatewayList[0].Live {
@@ -355,6 +364,9 @@ func TestStartServesThePage(t *testing.T) {
 	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") || !strings.Contains(string(body), "Outstanding full") || !strings.Contains(string(body), "Failed backups") {
 		t.Fatalf("page %s", body)
 	}
+	if !strings.Contains(string(body), `id="tier-toggle"`) || !strings.Contains(string(body), `id="backup-toggle"`) {
+		t.Fatal("page has no cluster pause switches")
+	}
 	if !strings.Contains(string(body), `id="version-tag"`) || !strings.Contains(string(body), version.String()) {
 		t.Fatal("page does not show the running version")
 	}
@@ -456,6 +468,56 @@ func putBackup(t *testing.T, st *memstore.Store, rel string, rec backup.State) {
 	}
 	if _, err := st.Create(context.Background(), backup.Key(rel), raw); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestControlSwitchIsShared(t *testing.T) {
+	st := memstore.New()
+	h := &handler{node: "gw-1", store: st, cfg: config.Config{NodeID: "gw-1"}}
+	post := func(body string) ControlStatus {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/control", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+		var got ControlStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := post(`{"tier_paused":true}`)
+	if !got.TierPaused || got.TierBy != "gw-1" || got.TierAt == "" || got.BackupPaused {
+		t.Fatalf("%+v", got)
+	}
+	got = post(`{"backup_paused":true}`)
+	if !got.TierPaused || got.TierBy != "gw-1" || !got.BackupPaused || got.BackupBy != "gw-1" {
+		t.Fatalf("both %+v", got)
+	}
+	view, err := Snapshot(context.Background(), "gw-2", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.Control.TierPaused || !view.Control.BackupPaused || view.Control.TierBy != "gw-1" {
+		t.Fatalf("snapshot %+v", view.Control)
+	}
+	got = post(`{"tier_paused":false}`)
+	if got.TierPaused || !got.BackupPaused || got.TierBy != "gw-1" {
+		t.Fatalf("resumed %+v", got)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/control", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/control", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("get %d", rec.Code)
 	}
 }
 

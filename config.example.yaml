@@ -17,6 +17,12 @@
 # Every gateway should advertise the same global numbers; the smallest
 # non-zero value wins. A gateway that misses heartbeats (about 6s) drops out
 # and its share is given to the ones that remain.
+#
+# Pausing tier transitions or backup is not a setting in this file. The
+# dashboard and `cephfs-tiering pause` write one document in the shared
+# store, and every gateway follows it. Recalls and `migrate` keep running
+# while tier transitions are paused. A copy or hpack that has already
+# started finishes. With no document, the enabled flags below are what runs.
 
 node_id: ${hostname}
 # The tree knfsd exports. hpack walks this path.
@@ -114,7 +120,13 @@ archive:
 
 # One hpack archive per directory at this depth under the mount.
 # Level 2 is /cern/home/<letter>/<user>.
-# Images stay on this gateway. ZIP volumes go to CTA.
+# The SquashFS image stays in archive_dir. ZIP volumes go to CTA.
+# archive_dir is a local directory, or a root:// or s3:// prefix.
+# A URI is the hpack archive prefix and adds --remote. zip_prefix stays separate.
+# Any live gateway may run the next pass, so archive_dir must be the same
+# location on every gateway.
+# archive_dir may be on a CephFS mount when that directory already contains
+# an empty .nobackup file. hpack then skips it, and so does this process.
 backup:
   enabled: false
   level: 2
@@ -125,6 +137,8 @@ backup:
   merge_bin: hmerge
   archive_dir: /var/lib/cephfs-tiering/backup
   zip_prefix: root://xrootd.example:1094//tape/hpack
+  # hpack --volume-size. Empty means 10G.
+  volume_size: 10G
   min_size: 1048576
   # Optional. Passed to hpack and hmerge as --authz. Not written into archive.json.
   token: ""

@@ -41,7 +41,7 @@ func Queue(ctx context.Context, st store.Store, path string, vol int, info fsys.
 	rec := record.File{
 		Path: path, Vol: vol, Dev: info.Dev, Inode: info.Inode, Size: info.Size,
 		MTime: info.ModTime.UnixNano(), Target: to, RecallTo: recallTo, Force: true,
-		Seen: seen.UnixNano(),
+		Manual: true, Seen: seen.UnixNano(),
 	}
 	applyDirection(&rec)
 	buf, err := rec.Marshal()

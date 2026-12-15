@@ -96,6 +96,7 @@ type BackupView struct {
 	ArchiveDir string  `json:"archive_dir,omitempty"`
 	ZipPrefix  string  `json:"zip_prefix,omitempty"`
 	MinSize    int64   `json:"min_size"`
+	VolumeSize string  `json:"volume_size,omitempty"`
 	TokenSet   bool    `json:"token_set"`
 }
 
@@ -190,6 +191,7 @@ func Describe(cfg config.Config) ConfigView {
 			ArchiveDir: cfg.Backup.ArchiveDir,
 			ZipPrefix:  cfg.Backup.ZipPrefix,
 			MinSize:    cfg.Backup.MinSize,
+			VolumeSize: cfg.Backup.VolumeSize,
 			TokenSet:   strings.TrimSpace(cfg.Backup.Token) != "",
 		},
 		Gateway: RateView{

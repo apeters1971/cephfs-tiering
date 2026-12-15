@@ -1,11 +1,15 @@
 // Package backup schedules one HPACK archive per directory at a configured
-// depth. The SquashFS image stays on local disk. ZIP volumes go to CTA
-// through an XRootD prefix. Incrementals always reference the current full
-// archive. When an incremental's uncompressed bytes exceed the configured
-// fraction of that full, hmerge replaces it with a new full.
+// depth. The SquashFS image stays in archive_dir, a local directory or a
+// root:// or s3:// prefix. A URI is passed to hpack and hmerge with --remote.
+// ZIP volumes go to CTA through an XRootD prefix. Incrementals always
+// reference the current full archive in archive_dir, so a later run can
+// continue on any gateway that can read that location. When an incremental's
+// uncompressed bytes exceed the configured fraction of that full, hmerge
+// replaces it with a new full.
 package backup
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,18 +27,37 @@ import (
 	"cephfs-tiering/internal/fsys"
 )
 
-// State is the KV record for one backup tree. The owner is sticky while that
-// gateway is live, because the SquashFS image is on its local disk.
+// State is the KV record for one backup tree. Owner is the gateway that last
+// claimed it. The next run is hashed across the gateways that are live, and
+// the previous full and incremental stay in archive_dir.
 type State struct {
-	Path         string `json:"path"`
-	Owner        string `json:"owner"`
-	BusyUntil    int64  `json:"busy_until,omitempty"`
-	Base         string `json:"base,omitempty"`
-	BaseBytes    int64  `json:"base_bytes,omitempty"`
-	Incr         string `json:"incr,omitempty"`
-	IncrBytes    int64  `json:"incr_bytes,omitempty"`
-	PendingMerge bool   `json:"pending_merge,omitempty"`
-	NextRun      int64  `json:"next_run,omitempty"`
+	Path      string `json:"path"`
+	Owner     string `json:"owner"`
+	BusyUntil int64  `json:"busy_until,omitempty"`
+	// Started is the unix nano time of the current attempt. Progress is the
+	// latest status line from hpack or hmerge while that attempt is running.
+	Started        int64  `json:"started,omitempty"`
+	Progress       string `json:"progress,omitempty"`
+	Base           string `json:"base,omitempty"`
+	BaseBytes      int64  `json:"base_bytes,omitempty"`
+	BaseCompressed int64  `json:"base_compressed,omitempty"`
+	Incr           string `json:"incr,omitempty"`
+	IncrBytes      int64  `json:"incr_bytes,omitempty"`
+	IncrCompressed int64  `json:"incr_compressed,omitempty"`
+	// TreeBytes is ceph.dir.rbytes of the source directory.
+	TreeBytes int64 `json:"tree_bytes,omitempty"`
+	// File counts from archive.json. Files is total_regular. Squash is
+	// files.inlined (stored in the SquashFS image). ZipFiles is
+	// files.truncated (payload copied into ZIP). -1 means the field was
+	// absent. The incremental fields describe the current incremental only.
+	BaseFiles    int64 `json:"base_files,omitempty"`
+	BaseSquash   int64 `json:"base_squash,omitempty"`
+	BaseZipFiles int64 `json:"base_zip_files,omitempty"`
+	IncrFiles    int64 `json:"incr_files,omitempty"`
+	IncrSquash   int64 `json:"incr_squash,omitempty"`
+	IncrZipFiles int64 `json:"incr_zip_files,omitempty"`
+	PendingMerge bool  `json:"pending_merge,omitempty"`
+	NextRun      int64 `json:"next_run,omitempty"`
 	// LastError is the latest failed attempt. A later success clears it.
 	LastError string `json:"last_error,omitempty"`
 }
@@ -47,7 +70,8 @@ func Key(rel string) string {
 
 // Trees lists directories exactly level components below mount.
 // A level of 4 on a mount that holds cern/home/a/<user> is one tree per user.
-// <mount>/.tiering is skipped.
+// <mount>/.tiering is skipped, and so is any directory that contains
+// .nobackup. HPACK skips that directory too.
 func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 	if level < 1 {
 		return nil, fmt.Errorf("backup level %d is below 1", level)
@@ -66,7 +90,7 @@ func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			if name == ".tiering" {
+			if name == ".tiering" || name == ".nobackup" {
 				continue
 			}
 			next := filepath.Join(dir, name)
@@ -79,6 +103,11 @@ func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 			}
 			if !info.Mode.IsDir() {
 				continue
+			}
+			if _, err := fs.Stat(filepath.Join(next, ".nobackup")); err == nil {
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 			if err := walk(next, depth+1); err != nil {
 				return err
@@ -93,16 +122,12 @@ func Trees(fs fsys.Ops, mount string, level int) ([]string, error) {
 	return out, nil
 }
 
-// Assignee is the gateway that should run this tree. A live sticky owner
-// keeps it. Otherwise the relative path is hashed across the sorted live ids.
-func Assignee(rel string, live []string, sticky string) string {
+// Assignee is the gateway that should run this tree on this pass. The
+// relative path is hashed across the sorted live ids. The choice is made
+// again from whoever is live, because the SquashFS image stays in archive_dir.
+func Assignee(rel string, live []string) string {
 	ids := append([]string(nil), live...)
 	sort.Strings(ids)
-	for _, id := range ids {
-		if id == sticky {
-			return sticky
-		}
-	}
 	if len(ids) == 0 {
 		return ""
 	}
@@ -148,35 +173,118 @@ func TreeZip(root, rel string) string {
 	return root + "/" + rel
 }
 
+// Remote reports an archive prefix hpack stores with --remote.
+// root:// and s3:// are staged locally and uploaded; a filesystem path is not.
+func Remote(dir string) bool {
+	dir = strings.TrimSpace(dir)
+	return strings.HasPrefix(dir, "root://") || strings.HasPrefix(dir, "s3://")
+}
+
+// TreePrefix is the archive prefix for one tree. A remote archive_dir keeps
+// its URI, including the double slash in root://, and the relative path is
+// appended. A local directory is joined as a filesystem path.
+func TreePrefix(dir, rel string) string {
+	rel = strings.Trim(filepath.ToSlash(rel), "/")
+	if Remote(dir) {
+		dir = strings.TrimRight(strings.TrimSpace(dir), "/")
+		if rel == "" || rel == "." {
+			return dir
+		}
+		return dir + "/" + rel
+	}
+	if rel == "" || rel == "." {
+		return filepath.Clean(dir)
+	}
+	return filepath.Join(dir, filepath.FromSlash(rel))
+}
+
 // ArchiveName is the HPACK archive directory name. The kind prefix keeps a
 // full, an incremental, and a merge from colliding in the same second.
 func ArchiveName(kind string, now time.Time) string {
 	return kind + "-" + now.UTC().Format("2006-01-02_15-04-05")
 }
 
+// Interrupted lists archive directories left by a failed or killed hpack or
+// hmerge. base and incr are the names recorded for the current images and are
+// kept. Any other full-, incr-, or merge- directory in dir is unfinished:
+// a completed run is recorded before its directory is kept. A remote prefix
+// has no local directory to scan.
+func Interrupted(dir, base, incr string) ([]string, error) {
+	if Remote(dir) {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || name == base || name == incr || !archiveDir(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func archiveDir(name string) bool {
+	_, ok := archiveWhen(name)
+	return ok
+}
+
+// Leftover reports an archive directory that is not the recorded full or incremental.
+func Leftover(name, base, incr string) bool {
+	return archiveDir(name) && name != base && name != incr
+}
+
+func archiveWhen(name string) (time.Time, bool) {
+	kind, rest, ok := strings.Cut(name, "-")
+	if !ok || (kind != "full" && kind != "incr" && kind != "merge") {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02_15-04-05", rest)
+	if err != nil || t.Format("2006-01-02_15-04-05") != rest {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
 // Request is one tree's HPACK invocation.
 type Request struct {
-	Bin      string
-	MergeBin string
-	Source   string
-	Prefix   string
-	Zip      string
-	MinSize  int64
-	Ratio    float64
-	Now      time.Time
+	Bin        string
+	MergeBin   string
+	Source     string
+	Prefix     string
+	Zip        string
+	MinSize    int64
+	VolumeSize string
+	Ratio      float64
+	Now        time.Time
 	// Token is passed as --authz to hpack and hmerge. Empty omits the flag.
 	Token string
+	// Remote asks hpack and hmerge to stage the SquashFS image and upload it
+	// to Prefix. Set when Prefix is a root:// or s3:// URI.
+	Remote bool
+	// OnProgress receives the latest status line from hpack or hmerge.
+	// It can be called often. Nil discards the lines.
+	OnProgress func(string)
 }
 
 // Runner starts hpack or hmerge. Argv[0] is the binary.
 type Runner interface {
-	Run(ctx context.Context, argv []string) error
+	Run(ctx context.Context, argv []string) ([]byte, error)
 }
 
 // MarkNoBackup creates dir and an empty .nobackup file at its top level.
-// HPACK then skips that directory when a walk reaches it.
+// HPACK then skips that directory when a walk reaches it. A remote prefix
+// is not a local directory, so there is nothing to mark.
 func MarkNoBackup(dir string) error {
-	if dir == "" {
+	if dir == "" || Remote(dir) {
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -193,8 +301,10 @@ func MarkNoBackup(dir string) error {
 // updated record plus local archive names that are no longer referenced.
 // The caller persists the record before deleting those directories.
 func Execute(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
-	if err := os.MkdirAll(req.Prefix, 0o755); err != nil {
-		return st, nil, err
+	if !req.remote() {
+		if err := os.MkdirAll(req.Prefix, 0o755); err != nil {
+			return st, nil, err
+		}
 	}
 	switch {
 	case st.PendingMerge && st.Base != "" && st.Incr != "":
@@ -208,34 +318,46 @@ func Execute(ctx context.Context, run Runner, st State, req Request) (State, []s
 
 func full(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
 	name := ArchiveName("full", req.Now)
-	if err := run.Run(ctx, hpack(req, name, "")); err != nil {
+	out, err := invoke(ctx, run, hpack(req, name, ""), req.OnProgress)
+	if err != nil {
 		return st, nil, err
 	}
-	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	sz, err := readSizes(req, name, out)
 	if err != nil {
 		return st, nil, err
 	}
 	st.Base = name
-	st.BaseBytes = n
+	st.BaseBytes = sz.Uncompressed
+	st.BaseCompressed = recordedCompressed(sz)
+	applyBaseFiles(&st, sz)
 	st.Incr = ""
 	st.IncrBytes = 0
+	st.IncrCompressed = 0
+	st.IncrFiles = 0
+	st.IncrSquash = 0
+	st.IncrZipFiles = 0
 	st.PendingMerge = false
 	return st, nil, nil
 }
 
 func incremental(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
 	name := ArchiveName("incr", req.Now)
-	if err := run.Run(ctx, hpack(req, name, st.Base)); err != nil {
+	out, err := invoke(ctx, run, hpack(req, name, st.Base), req.OnProgress)
+	if err != nil {
 		return st, nil, err
 	}
-	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	sz, err := readSizes(req, name, out)
 	if err != nil {
 		return st, nil, err
 	}
 	prev := st.Incr
 	st.Incr = name
-	st.IncrBytes = n
-	if NeedsMerge(n, st.BaseBytes, req.Ratio) {
+	st.IncrBytes = sz.Uncompressed
+	st.IncrCompressed = recordedCompressed(sz)
+	st.IncrFiles = recordedCount(sz.HasFiles, sz.Files)
+	st.IncrSquash = recordedCount(sz.HasSquash, sz.Squash)
+	st.IncrZipFiles = recordedCount(sz.HasZipFiles, sz.ZipFiles)
+	if NeedsMerge(sz.Uncompressed, st.BaseBytes, req.Ratio) {
 		st.PendingMerge = true
 		return st, nil, nil
 	}
@@ -248,18 +370,47 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 
 func merge(ctx context.Context, run Runner, st State, req Request) (State, []string, error) {
 	name := ArchiveName("merge", req.Now)
-	if err := run.Run(ctx, hmerge(req, st.Base, st.Incr, name)); err != nil {
+	out, err := invoke(ctx, run, hmerge(req, st.Base, st.Incr, name), req.OnProgress)
+	if err != nil {
 		return st, nil, err
 	}
-	n, err := Uncompressed(filepath.Join(req.Prefix, name, "archive.json"))
+	sz, err := readSizes(req, name, out)
 	if err != nil {
 		return st, nil, err
 	}
 	drop := []string{st.Base, st.Incr}
+	uncompressed := sz.Uncompressed
+	compressed := recordedCompressed(sz)
+	if !sz.HasUncompressed {
+		uncompressed = positive(st.BaseBytes) + positive(st.IncrBytes)
+	}
+	if !sz.HasCompressed {
+		compressed = positive(st.BaseCompressed) + positive(st.IncrCompressed)
+	}
+	files := recordedCount(sz.HasFiles, sz.Files)
+	squash := recordedCount(sz.HasSquash, sz.Squash)
+	zipFiles := recordedCount(sz.HasZipFiles, sz.ZipFiles)
+	if !sz.HasFiles {
+		files = sumCounts(st.BaseFiles, st.IncrFiles)
+	}
+	if !sz.HasSquash {
+		squash = sumCounts(st.BaseSquash, st.IncrSquash)
+	}
+	if !sz.HasZipFiles {
+		zipFiles = sumCounts(st.BaseZipFiles, st.IncrZipFiles)
+	}
 	st.Base = name
-	st.BaseBytes = n
+	st.BaseBytes = uncompressed
+	st.BaseCompressed = compressed
+	st.BaseFiles = files
+	st.BaseSquash = squash
+	st.BaseZipFiles = zipFiles
 	st.Incr = ""
 	st.IncrBytes = 0
+	st.IncrCompressed = 0
+	st.IncrFiles = 0
+	st.IncrSquash = 0
+	st.IncrZipFiles = 0
 	st.PendingMerge = false
 	return st, drop, nil
 }
@@ -268,6 +419,12 @@ func hpack(req Request, name, ref string) []string {
 	argv := []string{req.Bin, req.Source, req.Prefix, name, "-f", "-j", "--zip-prefix=" + req.Zip}
 	if req.MinSize > 0 {
 		argv = append(argv, "--min-size="+strconv.FormatInt(req.MinSize, 10))
+	}
+	if req.VolumeSize != "" {
+		argv = append(argv, "--volume-size="+req.VolumeSize)
+	}
+	if req.remote() {
+		argv = append(argv, "--remote")
 	}
 	if ref != "" {
 		argv = append(argv, "--ref", req.Prefix, ref)
@@ -280,7 +437,26 @@ func hmerge(req Request, base, incr, out string) []string {
 		req.MergeBin, req.Prefix, base, req.Prefix, incr, req.Prefix, out,
 		"-f", "--zip-prefix=" + req.Zip,
 	}
+	if req.remote() {
+		argv = append(argv, "--remote")
+	}
 	return appendAuthz(argv, req.Token)
+}
+
+func (req Request) remote() bool {
+	return req.Remote || Remote(req.Prefix)
+}
+
+// invoke runs argv. A runner that implements RunWatch can report status
+// lines while the process is still going. Other runners run to completion.
+func invoke(ctx context.Context, run Runner, argv []string, onLine func(string)) ([]byte, error) {
+	type watcher interface {
+		RunWatch(context.Context, []string, func(string)) ([]byte, error)
+	}
+	if w, ok := run.(watcher); ok {
+		return w.RunWatch(ctx, argv, onLine)
+	}
+	return run.Run(ctx, argv)
 }
 
 // appendAuthz adds hpack's --authz flag. The token stays one argument, so it
@@ -293,19 +469,166 @@ func appendAuthz(argv []string, token string) []string {
 	return append(argv, "--authz="+token)
 }
 
-// Uncompressed reads sizes.uncompressed_bytes from an HPACK archive.json.
-func Uncompressed(path string) (int64, error) {
+// Sizes is the accounting hpack writes into archive.json.
+// Uncompressed is the ZIP payload before compression. Compressed is the
+// stored ZIP size. Files is total_regular. Squash is files.inlined, the
+// files kept in the SquashFS image. ZipFiles is files.truncated, the files
+// whose payload is in the ZIP. hmerge does not write these fields.
+type Sizes struct {
+	Uncompressed    int64
+	Compressed      int64
+	Files           int64
+	Squash          int64
+	ZipFiles        int64
+	HasUncompressed bool
+	HasCompressed   bool
+	HasFiles        bool
+	HasSquash       bool
+	HasZipFiles     bool
+}
+
+// ArchiveSizes reads sizes.uncompressed_bytes and sizes.compressed_bytes.
+func ArchiveSizes(path string) (Sizes, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return 0, err
+		return Sizes{}, err
 	}
+	sz, err := parseSizes(b)
+	if err != nil {
+		return Sizes{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return sz, nil
+}
+
+func parseSizes(b []byte) (Sizes, error) {
 	var doc struct {
 		Sizes struct {
-			Uncompressed int64 `json:"uncompressed_bytes"`
+			Uncompressed *int64 `json:"uncompressed_bytes"`
+			Compressed   *int64 `json:"compressed_bytes"`
 		} `json:"sizes"`
+		Files struct {
+			Total     *int64 `json:"total_regular"`
+			Inlined   *int64 `json:"inlined"`
+			Truncated *int64 `json:"truncated"`
+		} `json:"files"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
-		return 0, fmt.Errorf("%s: %w", path, err)
+		return Sizes{}, err
 	}
-	return doc.Sizes.Uncompressed, nil
+	var sz Sizes
+	if doc.Sizes.Uncompressed != nil {
+		sz.Uncompressed = *doc.Sizes.Uncompressed
+		sz.HasUncompressed = true
+	}
+	if doc.Sizes.Compressed != nil {
+		sz.Compressed = *doc.Sizes.Compressed
+		sz.HasCompressed = true
+	}
+	if doc.Files.Total != nil {
+		sz.Files = *doc.Files.Total
+		sz.HasFiles = true
+	}
+	if doc.Files.Inlined != nil {
+		sz.Squash = *doc.Files.Inlined
+		sz.HasSquash = true
+	}
+	if doc.Files.Truncated != nil {
+		sz.ZipFiles = *doc.Files.Truncated
+		sz.HasZipFiles = true
+	}
+	return sz, nil
+}
+
+// readSizes prefers archive.json next to the image. hpack --remote publishes
+// that file to the remote prefix and removes the local staging directory, so
+// the sizes are then taken from the JSON hpack prints with -j.
+func readSizes(req Request, name string, out []byte) (Sizes, error) {
+	sz, err := ArchiveSizes(archiveJSON(req.Prefix, name))
+	if err == nil {
+		return sz, nil
+	}
+	if !req.remote() {
+		return Sizes{}, err
+	}
+	if parsed, ok := sizesFromOutput(out); ok {
+		return parsed, nil
+	}
+	return Sizes{}, nil
+}
+
+func archiveJSON(prefix, name string) string {
+	if Remote(prefix) {
+		return strings.TrimRight(prefix, "/") + "/" + name + "/archive.json"
+	}
+	return filepath.Join(prefix, name, "archive.json")
+}
+
+func sizesFromOutput(out []byte) (Sizes, bool) {
+	for i := 0; i < len(out); i++ {
+		if out[i] != '{' {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(out[i:]))
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			continue
+		}
+		sz, err := parseSizes(raw)
+		if err != nil || (!sz.HasUncompressed && !sz.HasCompressed && !sz.HasFiles && !sz.HasSquash && !sz.HasZipFiles) {
+			continue
+		}
+		return sz, true
+	}
+	return Sizes{}, false
+}
+
+// recordedCompressed returns the stored size, or -1 when archive.json was
+// read and did not name one. Zero would be read again on the next pass.
+func recordedCompressed(sz Sizes) int64 {
+	if !sz.HasCompressed {
+		return -1
+	}
+	if sz.Compressed > 0 {
+		return sz.Compressed
+	}
+	return -1
+}
+
+func applyBaseFiles(st *State, sz Sizes) {
+	st.BaseFiles, st.BaseSquash, st.BaseZipFiles = StoreCounts(sz)
+}
+
+// Accounting parses the size and file fields hpack writes into archive.json.
+func Accounting(b []byte) (Sizes, error) {
+	return parseSizes(b)
+}
+
+// StoreCounts returns the recorded file totals. A missing or zero count is -1.
+func StoreCounts(sz Sizes) (files, squash, zip int64) {
+	return recordedCount(sz.HasFiles, sz.Files), recordedCount(sz.HasSquash, sz.Squash), recordedCount(sz.HasZipFiles, sz.ZipFiles)
+}
+
+// recordedCount returns a positive file count, or -1 when archive.json was
+// read and did not name one. Zero would be read again on the next pass.
+func recordedCount(has bool, n int64) int64 {
+	if has && n > 0 {
+		return n
+	}
+	return -1
+}
+
+// sumCounts adds two recorded counts. A non-positive value was absent.
+func sumCounts(a, b int64) int64 {
+	n := positive(a) + positive(b)
+	if n == 0 {
+		return -1
+	}
+	return n
+}
+
+func positive(n int64) int64 {
+	if n > 0 {
+		return n
+	}
+	return 0
 }

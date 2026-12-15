@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"cephfs-tiering/internal/backup"
+	"cephfs-tiering/internal/control"
 	"cephfs-tiering/internal/membership"
 	"cephfs-tiering/internal/record"
 	"cephfs-tiering/internal/store"
@@ -88,10 +89,13 @@ type Tiering struct {
 }
 
 // RunningBackup is one tree whose lease says a backup is in progress.
+// Started is unix seconds. Progress is the latest hpack or hmerge line.
 type RunningBackup struct {
-	Path  string `json:"path"`
-	Owner string `json:"owner"`
-	Kind  string `json:"kind"`
+	Path     string `json:"path"`
+	Owner    string `json:"owner"`
+	Kind     string `json:"kind"`
+	Progress string `json:"progress,omitempty"`
+	Started  int64  `json:"started,omitempty"`
 }
 
 // FailedBackup is one tree whose latest attempt failed and is not running now.
@@ -107,18 +111,34 @@ type FailedBackup struct {
 // IncrDue counts trees due for an incremental, including a failed attempt
 // that is waiting out its retry. A running tree is counted only as running.
 type Backups struct {
-	Trees     int             `json:"trees"`
-	Running   int             `json:"running"`
-	Full      int             `json:"full"`
-	Incr      int             `json:"incremental"`
-	Merging   int             `json:"merging"`
-	FullDue   int             `json:"full_due"`
-	IncrDue   int             `json:"incremental_due"`
-	Failed    int             `json:"failed"`
-	FullBytes int64           `json:"full_bytes"`
-	IncrBytes int64           `json:"incremental_bytes"`
-	Active    []RunningBackup `json:"active"`
-	Failures  []FailedBackup  `json:"failures"`
+	Trees       int             `json:"trees"`
+	Running     int             `json:"running"`
+	Full        int             `json:"full"`
+	Incr        int             `json:"incremental"`
+	Merging     int             `json:"merging"`
+	FullDue     int             `json:"full_due"`
+	IncrDue     int             `json:"incremental_due"`
+	Failed      int             `json:"failed"`
+	FullBytes   int64           `json:"full_bytes"`
+	IncrBytes   int64           `json:"incremental_bytes"`
+	TreeBytes   int64           `json:"tree_bytes"`
+	BackupBytes int64           `json:"backup_bytes"`
+	Files       int64           `json:"files"`
+	SquashFiles int64           `json:"squash_files"`
+	ZipFiles    int64           `json:"zip_files"`
+	Active      []RunningBackup `json:"active"`
+	Failures    []FailedBackup  `json:"failures"`
+}
+
+// ControlStatus is the cluster pause, the same document on every gateway.
+// At is RFC3339 in UTC. By is the gateway that last changed that switch.
+type ControlStatus struct {
+	TierPaused   bool   `json:"tier_paused"`
+	TierBy       string `json:"tier_by,omitempty"`
+	TierAt       string `json:"tier_at,omitempty"`
+	BackupPaused bool   `json:"backup_paused"`
+	BackupBy     string `json:"backup_by,omitempty"`
+	BackupAt     string `json:"backup_at,omitempty"`
 }
 
 // View is one dashboard sample.
@@ -127,10 +147,30 @@ type View struct {
 	Gateways       int             `json:"gateways"`
 	GatewayList    []GatewayStatus `json:"gateway_list,omitempty"`
 	Now            time.Time       `json:"now"`
+	Control        ControlStatus   `json:"control"`
 	Tiering        Tiering         `json:"tiering"`
 	Timeline       []Point         `json:"timeline"`
 	Backup         Backups         `json:"backup"`
 	BackupTimeline []Point         `json:"backup_timeline"`
+}
+
+// ControlView formats a pause document for the page.
+func ControlView(s control.State) ControlStatus {
+	return ControlStatus{
+		TierPaused:   s.TierPaused,
+		TierBy:       s.TierBy,
+		TierAt:       rfc3339(s.TierAt),
+		BackupPaused: s.BackupPaused,
+		BackupBy:     s.BackupBy,
+		BackupAt:     rfc3339(s.BackupAt),
+	}
+}
+
+func rfc3339(ns int64) string {
+	if ns == 0 {
+		return ""
+	}
+	return time.Unix(0, ns).UTC().Format(time.RFC3339)
 }
 
 // Snapshot reads the shared store. Counts and both timelines include every gateway.
@@ -140,8 +180,13 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
+	ctrl, err := control.Load(ctx, st)
+	if err != nil {
+		return View{}, err
+	}
 	view := View{
 		Node: node, Now: now,
+		Control:  ControlView(ctrl),
 		Timeline: tier, BackupTimeline: back,
 		Tiering: Tiering{
 			ByState: map[string]int{},
@@ -262,6 +307,18 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 			view.Backup.Incr++
 			view.Backup.IncrBytes += st.IncrBytes
 		}
+		if st.TreeBytes > 0 {
+			view.Backup.TreeBytes += st.TreeBytes
+		}
+		if st.BaseCompressed > 0 {
+			view.Backup.BackupBytes += st.BaseCompressed
+		}
+		if st.IncrCompressed > 0 {
+			view.Backup.BackupBytes += st.IncrCompressed
+		}
+		view.Backup.Files += positiveCount(st.BaseFiles) + positiveCount(st.IncrFiles)
+		view.Backup.SquashFiles += positiveCount(st.BaseSquash) + positiveCount(st.IncrSquash)
+		view.Backup.ZipFiles += positiveCount(st.BaseZipFiles) + positiveCount(st.IncrZipFiles)
 		if st.PendingMerge {
 			view.Backup.Merging++
 		}
@@ -270,6 +327,7 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 			view.Backup.Running++
 			view.Backup.Active = append(view.Backup.Active, RunningBackup{
 				Path: st.Path, Owner: st.Owner, Kind: backupKind(st),
+				Progress: st.Progress, Started: startedSeconds(st.Started),
 			})
 		} else if st.LastError != "" {
 			view.Backup.Failed++
@@ -330,6 +388,20 @@ func fileItem(rec record.File) FileItem {
 		Attempts: rec.Attempts,
 		Error:    rec.LastError,
 	}
+}
+
+func positiveCount(n int64) int64 {
+	if n > 0 {
+		return n
+	}
+	return 0
+}
+
+func startedSeconds(ns int64) int64 {
+	if ns <= 0 {
+		return 0
+	}
+	return ns / int64(time.Second)
 }
 
 func backupKind(st backup.State) string {
