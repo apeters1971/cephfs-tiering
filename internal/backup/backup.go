@@ -35,6 +35,8 @@ type State struct {
 	IncrBytes    int64  `json:"incr_bytes,omitempty"`
 	PendingMerge bool   `json:"pending_merge,omitempty"`
 	NextRun      int64  `json:"next_run,omitempty"`
+	// LastError is the latest failed attempt. A later success clears it.
+	LastError string `json:"last_error,omitempty"`
 }
 
 // Key is the KV name for a tree's relative path.

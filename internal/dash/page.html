@@ -276,6 +276,7 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 14px;
   }
+  .kpis.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .kpi {
     background: var(--surface);
     border: 1px solid var(--line);
@@ -555,7 +556,7 @@
   tbody tr:hover td { background: var(--surface-2); }
   .empty-row td { color: var(--muted); text-align: center; padding: 22px 16px; }
   .path-cell { font-family: var(--mono); font-size: 12px; word-break: break-all; }
-  .err-text { color: var(--red-ink); font-size: 12.5px; }
+  .err-text { color: var(--red-ink); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .sub-path { color: var(--muted); font-family: var(--mono); font-size: 11.5px; line-height: 1.5; }
   tr.fs-warm td:first-child { box-shadow: inset 3px 0 0 var(--green); }
   tr.fs-off td:first-child { box-shadow: inset 3px 0 0 var(--amber); }
@@ -593,12 +594,15 @@
   .peer-list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
   .peer-list li { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
 
+  @media (max-width: 1100px) {
+    .kpis.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
   @media (max-width: 1020px) {
     .breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .queue-hops { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   }
   @media (max-width: 820px) {
-    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpis, .kpis.six { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .queue-hops { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid-2 { grid-template-columns: 1fr; }
     .topbar-inner { padding: 10px 16px; }
@@ -653,7 +657,9 @@
         Overview <span class="tab-badge err" id="tab-err" style="display:none">0</span>
       </button>
       <button class="tab" data-tab="backup" role="tab" aria-selected="false">
-        Backup <span class="tab-badge run" id="tab-bk" style="display:none">0</span>
+        Backup
+        <span class="tab-badge err" id="tab-bk-err" style="display:none">0</span>
+        <span class="tab-badge run" id="tab-bk" style="display:none">0</span>
       </button>
       <button class="tab" data-tab="config" role="tab" aria-selected="false">
         Configuration
@@ -824,7 +830,17 @@
         <button class="icon-btn" type="button" onclick="setTab('config')">View configuration</button>
       </div>
 
-      <div class="kpis">
+      <div class="kpis six">
+        <div class="kpi amber" id="bk-full-due-card">
+          <div class="kpi-label">Outstanding full</div>
+          <div class="kpi-val" id="bk-full-due">–</div>
+          <div class="kpi-sub">no full archive yet</div>
+        </div>
+        <div class="kpi blue" id="bk-incr-due-card">
+          <div class="kpi-label">Outstanding incremental</div>
+          <div class="kpi-val" id="bk-incr-due">–</div>
+          <div class="kpi-sub">due or waiting to retry</div>
+        </div>
         <div class="kpi teal">
           <div class="kpi-label">Trees</div>
           <div class="kpi-val" id="trees">–</div>
@@ -869,16 +885,28 @@
         </div>
       </div>
 
-      <div class="panel">
+      <div class="panel" id="bk-list-panel">
         <div class="panel-head">
-          <h2 class="panel-title">Running now</h2>
+          <h2 class="panel-title" id="bk-list-title">Running now</h2>
+          <div class="seg" role="group" aria-label="Backup lists">
+            <button type="button" class="active" data-bk-list="running" id="bk-tab-running">Running</button>
+            <button type="button" data-bk-list="failed" id="bk-tab-failed">Failures</button>
+          </div>
           <span class="pill blue" id="bk-active-pill">0 running</span>
         </div>
-        <div class="panel-body flush">
+        <div class="panel-body flush" id="bk-running-body">
           <div class="table-wrap">
             <table>
               <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th></tr></thead>
               <tbody id="active"><tr class="empty-row"><td colspan="3">Nothing is running.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel-body flush" id="bk-failed-body" style="display:none">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Tree</th><th>Kind</th><th>Gateway</th><th>Error</th></tr></thead>
+              <tbody id="bk-failures"><tr class="empty-row"><td colspan="4">No failed backups.</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -991,11 +1019,19 @@ themeBtn.addEventListener("click", () => {
 });
 
 /* Metric toggle */
-document.querySelectorAll(".seg button").forEach(btn => {
+document.querySelectorAll(".seg button[data-metric]").forEach(btn => {
   btn.addEventListener("click", () => {
     tierMetric = btn.dataset.metric;
-    document.querySelectorAll(".seg button").forEach(b => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".seg button[data-metric]").forEach(b => b.classList.toggle("active", b === btn));
     if (lastStats) renderTierChart(lastStats.timeline || []);
+  });
+});
+
+let bkList = "running";
+document.querySelectorAll(".seg button[data-bk-list]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    bkList = btn.dataset.bkList;
+    if (lastStats) paintBackup(lastStats);
   });
 });
 
@@ -1587,6 +1623,72 @@ function targetPill(t) {
   return `<span class="pill off">warm</span>`;
 }
 
+function bkKindPill(kind) {
+  const k = kind || "backup";
+  const cls = k === "merge" ? "violet" : k === "full" ? "amber" : "blue";
+  return `<span class="pill ${cls}">${esc(k)}</span>`;
+}
+
+function paintBackup(s) {
+  const b = s.backup || {};
+  const fullDue = b.full_due || 0;
+  const incrDue = b.incremental_due || 0;
+  const nFail = b.failed || 0;
+  document.getElementById("bk-full-due").textContent = fmt.format(fullDue);
+  document.getElementById("bk-incr-due").textContent = fmt.format(incrDue);
+  document.getElementById("bk-full-due-card").className = "kpi " + (fullDue ? "red" : "amber");
+  document.getElementById("bk-incr-due-card").className = "kpi " + (incrDue ? "red" : "blue");
+  document.getElementById("trees").textContent = fmt.format(b.trees || 0);
+  document.getElementById("trees-s").textContent = fmt.format(b.full || 0) + " with a full archive";
+  document.getElementById("bk-running").textContent = fmt.format(b.running || 0);
+  document.getElementById("merging").textContent = fmt.format(b.merging || 0) + " waiting to merge";
+  document.getElementById("full-bytes").textContent = bytes(b.full_bytes);
+  document.getElementById("full-n").textContent = fmt.format(b.full || 0) + " full archives";
+  document.getElementById("incr-bytes").textContent = bytes(b.incremental_bytes);
+  document.getElementById("incr-n").textContent = fmt.format(b.incremental || 0) + " incrementals kept";
+  const tabBk = document.getElementById("tab-bk");
+  tabBk.style.display = b.running > 0 ? "" : "none";
+  tabBk.textContent = fmt.format(b.running || 0);
+  const tabBkErr = document.getElementById("tab-bk-err");
+  tabBkErr.style.display = nFail > 0 ? "" : "none";
+  tabBkErr.textContent = fmt.format(nFail);
+  renderBackupChart(s.backup_timeline || []);
+
+  const showFail = bkList === "failed";
+  document.getElementById("bk-tab-running").classList.toggle("active", !showFail);
+  document.getElementById("bk-tab-failed").classList.toggle("active", showFail);
+  document.getElementById("bk-tab-failed").textContent = nFail ? "Failures " + fmt.format(nFail) : "Failures";
+  document.getElementById("bk-running-body").style.display = showFail ? "none" : "";
+  document.getElementById("bk-failed-body").style.display = showFail ? "" : "none";
+  document.getElementById("bk-list-title").textContent = showFail ? "Failed backups" : "Running now";
+  document.getElementById("bk-list-panel").className = "panel" + (showFail && nFail > 0 ? " danger" : "");
+  const pill = document.getElementById("bk-active-pill");
+  const bkRows = b.active || [];
+  const fails = b.failures || [];
+  if (showFail) {
+    pill.textContent = `${fmt.format(nFail)} failed`;
+    pill.className = "pill" + (nFail ? " red" : "");
+  } else {
+    pill.textContent = `${fmt.format(bkRows.length)} running`;
+    pill.className = "pill blue";
+  }
+  document.getElementById("active").innerHTML = bkRows.length
+    ? bkRows.map(r => `<tr>
+        <td class="path-cell">${esc(r.path)}</td>
+        <td>${bkKindPill(r.kind)}</td>
+        <td class="mono nowrap">${esc(r.owner || "—")}</td>
+      </tr>`).join("")
+    : `<tr class="empty-row"><td colspan="3">Nothing is running.</td></tr>`;
+  document.getElementById("bk-failures").innerHTML = fails.length
+    ? fails.map(r => `<tr>
+        <td class="path-cell">${esc(r.path)}</td>
+        <td>${bkKindPill(r.kind)}</td>
+        <td class="mono nowrap">${esc(r.owner || "—")}</td>
+        <td class="err-text">${esc(r.error || "unknown error")}</td>
+      </tr>`).join("")
+    : `<tr class="empty-row"><td colspan="4">No failed backups.</td></tr>`;
+}
+
 function paintHop(id, hop) {
   const h = hop || {};
   document.getElementById(id).textContent = fmt.format(h.files || 0);
@@ -1678,28 +1780,7 @@ async function tick() {
       : `<tr class="empty-row"><td colspan="3">No failed migrations.</td></tr>`;
 
     /* Backup */
-    document.getElementById("trees").textContent = fmt.format(s.backup.trees);
-    document.getElementById("trees-s").textContent = fmt.format(s.backup.full) + " with a full archive";
-    document.getElementById("bk-running").textContent = fmt.format(s.backup.running);
-    document.getElementById("merging").textContent = fmt.format(s.backup.merging) + " waiting to merge";
-    document.getElementById("full-bytes").textContent = bytes(s.backup.full_bytes);
-    document.getElementById("full-n").textContent = fmt.format(s.backup.full) + " full archives";
-    document.getElementById("incr-bytes").textContent = bytes(s.backup.incremental_bytes);
-    document.getElementById("incr-n").textContent = fmt.format(s.backup.incremental) + " incrementals kept";
-    const tabBk = document.getElementById("tab-bk");
-    tabBk.style.display = s.backup.running > 0 ? "" : "none";
-    tabBk.textContent = fmt.format(s.backup.running);
-    renderBackupChart(s.backup_timeline || []);
-
-    const bkRows = s.backup.active || [];
-    document.getElementById("bk-active-pill").textContent = `${bkRows.length} running`;
-    document.getElementById("active").innerHTML = bkRows.length
-      ? bkRows.map(r => `<tr>
-          <td class="path-cell">${esc(r.path)}</td>
-          <td><span class="pill blue">${esc(r.kind)}</span></td>
-          <td class="mono nowrap">${esc(r.owner)}</td>
-        </tr>`).join("")
-      : `<tr class="empty-row"><td colspan="3">Nothing is running.</td></tr>`;
+    paintBackup(s);
   } catch (err) {
     document.getElementById("pulse").className = "pulse bad";
     errBox.style.display = "flex";

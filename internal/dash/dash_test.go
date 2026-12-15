@@ -195,6 +195,53 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	}
 }
 
+func TestSnapshotReportsOutstandingBackupsAndFailures(t *testing.T) {
+	st := memstore.New()
+	ctx := context.Background()
+	now := time.Now()
+	putBackup(t, st, "new", backup.State{Path: "/home/new"})
+	putBackup(t, st, "later", backup.State{
+		Path: "/home/later", Base: "full-1", NextRun: now.Add(time.Hour).UnixNano(),
+	})
+	putBackup(t, st, "due", backup.State{
+		Path: "/home/due", Owner: "gw-2", Base: "full-1", NextRun: now.Add(-time.Second).UnixNano(),
+	})
+	putBackup(t, st, "bad", backup.State{
+		Path: "/home/bad", Owner: "gw-1", Base: "full-1", Incr: "incr-1",
+		NextRun: now.Add(15 * time.Minute).UnixNano(), LastError: "hpack: exit status 1",
+	})
+	putBackup(t, st, "nofull", backup.State{
+		Path: "/home/nofull", LastError: "hpack: exit status 1", NextRun: now.Add(15 * time.Minute).UnixNano(),
+	})
+	putBackup(t, st, "run", backup.State{
+		Path: "/home/run", Owner: "gw-1", BusyUntil: now.Add(time.Minute).UnixNano(), LastError: "old",
+	})
+	putBackup(t, st, "merge", backup.State{
+		Path: "/home/merge", Owner: "gw-3", Base: "full-1", Incr: "incr-1", PendingMerge: true,
+		LastError: "unsquashfs failed for base archive",
+	})
+	view, err := Snapshot(ctx, "gw-1", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := view.Backup
+	if b.FullDue != 2 || b.IncrDue != 2 || b.Failed != 3 || b.Running != 1 || b.Merging != 1 {
+		t.Fatalf("backup %+v", b)
+	}
+	if len(b.Failures) != 3 || b.Failures[0].Path != "/home/bad" || b.Failures[0].Kind != "incremental" || b.Failures[0].Error != "hpack: exit status 1" {
+		t.Fatalf("failures %+v", b.Failures)
+	}
+	if b.Failures[1].Path != "/home/merge" || b.Failures[1].Kind != "merge" || b.Failures[1].Owner != "gw-3" || b.Failures[1].Error != "unsquashfs failed for base archive" {
+		t.Fatalf("failures %+v", b.Failures)
+	}
+	if b.Failures[2].Path != "/home/nofull" || b.Failures[2].Kind != "full" {
+		t.Fatalf("failures %+v", b.Failures)
+	}
+	if len(b.Active) != 1 || b.Active[0].Path != "/home/run" || b.Active[0].Kind != "full" {
+		t.Fatalf("active %+v", b.Active)
+	}
+}
+
 func TestSnapshotSplitsQueuedFilesByTier(t *testing.T) {
 	st := memstore.New()
 	ctx := context.Background()
@@ -305,7 +352,7 @@ func TestStartServesThePage(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	body, _ := io.ReadAll(res.Body)
-	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") {
+	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") || !strings.Contains(string(body), "Outstanding full") || !strings.Contains(string(body), "Failed backups") {
 		t.Fatalf("page %s", body)
 	}
 	if !strings.Contains(string(body), `id="version-tag"`) || !strings.Contains(string(body), version.String()) {
@@ -398,6 +445,17 @@ nats:
 	}
 	if !strings.Contains(rec.Body.String(), `"warm_disabled":true`) {
 		t.Fatalf("body %s", rec.Body.String())
+	}
+}
+
+func putBackup(t *testing.T, st *memstore.Store, rel string, rec backup.State) {
+	t.Helper()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), backup.Key(rel), raw); err != nil {
+		t.Fatal(err)
 	}
 }
 

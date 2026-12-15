@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -118,11 +119,13 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		var drop []string
 		snapshot, drop, err = backup.Execute(ctx, run, snapshot, req)
 		if err != nil {
-			a.log.Error("backup", "path", rel, "err", err)
+			msg := backupFailure(err, a.cfg.Backup.Token)
+			a.log.Error("backup", "path", rel, "err", msg)
 			stopRefresh()
 			mu.Lock()
 			st.BusyUntil = 0
 			st.NextRun = time.Now().Add(backupRetry).UnixNano()
+			st.LastError = msg
 			err = a.putTree(ctx, key, st, &rev)
 			mu.Unlock()
 			if err != nil {
@@ -134,6 +137,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		st = snapshot
 		st.Owner = a.id
 		st.Path = tree
+		st.LastError = ""
 		if st.PendingMerge && !pending {
 			st.BusyUntil = time.Now().Add(2 * time.Minute).UnixNano()
 			st.NextRun = 0
@@ -173,6 +177,20 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		a.log.Info("backup", "path", rel, "base", st.Base, "incremental", st.Incr)
 		return
 	}
+}
+
+// backupFailure is the text stored for the dashboard. The authz token is
+// removed so a command line echoed by hpack never lands in the shared store.
+func backupFailure(err error, token string) string {
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		msg = "backup failed"
+	}
+	token = strings.TrimSpace(token)
+	if token != "" {
+		msg = strings.ReplaceAll(msg, token, "[redacted]")
+	}
+	return msg
 }
 
 func unsafeArchive(name string) bool {

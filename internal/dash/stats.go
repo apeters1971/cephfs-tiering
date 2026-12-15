@@ -94,16 +94,31 @@ type RunningBackup struct {
 	Kind  string `json:"kind"`
 }
 
+// FailedBackup is one tree whose latest attempt failed and is not running now.
+type FailedBackup struct {
+	Path  string `json:"path"`
+	Owner string `json:"owner"`
+	Kind  string `json:"kind"`
+	Error string `json:"error"`
+}
+
 // Backups is the current backup records in the shared store.
+// FullDue counts trees that still have no full archive and are not running.
+// IncrDue counts trees due for an incremental, including a failed attempt
+// that is waiting out its retry. A running tree is counted only as running.
 type Backups struct {
 	Trees     int             `json:"trees"`
 	Running   int             `json:"running"`
 	Full      int             `json:"full"`
 	Incr      int             `json:"incremental"`
 	Merging   int             `json:"merging"`
+	FullDue   int             `json:"full_due"`
+	IncrDue   int             `json:"incremental_due"`
+	Failed    int             `json:"failed"`
 	FullBytes int64           `json:"full_bytes"`
 	IncrBytes int64           `json:"incremental_bytes"`
 	Active    []RunningBackup `json:"active"`
+	Failures  []FailedBackup  `json:"failures"`
 }
 
 // View is one dashboard sample.
@@ -250,17 +265,32 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		if st.PendingMerge {
 			view.Backup.Merging++
 		}
-		if st.BusyUntil > now.UnixNano() {
+		running := st.BusyUntil > now.UnixNano()
+		if running {
 			view.Backup.Running++
 			view.Backup.Active = append(view.Backup.Active, RunningBackup{
 				Path: st.Path, Owner: st.Owner, Kind: backupKind(st),
 			})
+		} else if st.LastError != "" {
+			view.Backup.Failed++
+			view.Backup.Failures = append(view.Backup.Failures, FailedBackup{
+				Path: st.Path, Owner: st.Owner, Kind: backupKind(st), Error: st.LastError,
+			})
+		}
+		if !running {
+			switch {
+			case st.Base == "":
+				view.Backup.FullDue++
+			case !st.PendingMerge && (st.NextRun <= now.UnixNano() || st.LastError != ""):
+				view.Backup.IncrDue++
+			}
 		}
 	}
 	sort.Slice(view.Backup.Active, func(i, j int) bool { return view.Backup.Active[i].Path < view.Backup.Active[j].Path })
 	if len(view.Backup.Active) > 12 {
 		view.Backup.Active = view.Backup.Active[:12]
 	}
+	sort.Slice(view.Backup.Failures, func(i, j int) bool { return view.Backup.Failures[i].Path < view.Backup.Failures[j].Path })
 	return view, nil
 }
 

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -69,6 +70,68 @@ func TestBackupFullThenMergeWhenTheIncrementalIsLarge(t *testing.T) {
 	}
 }
 
+func TestBackupKeepsTheErrorUntilTheNextSuccess(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: t.TempDir(), ZipPrefix: "root://eos:1094//tape/hpack",
+			Token: "s3cret-backup-token",
+		},
+	}
+	st := memstore.New()
+	ag := New(cfg, st, fs, nil, nil, nil)
+	fail := &failHpack{err: errors.New("hpack --authz=s3cret-backup-token: unsquashfs failed")}
+	ag.backupRun = fail
+	ctx := context.Background()
+	ag.backupPass(ctx)
+	ag.backupPass(ctx)
+	if fail.calls != 1 {
+		t.Fatalf("retried while waiting, calls %d", fail.calls)
+	}
+	raw, rev, err := st.Get(ctx, backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeBackup(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Base != "" || got.BusyUntil != 0 || got.NextRun <= time.Now().UnixNano() {
+		t.Fatalf("state %+v", got)
+	}
+	if strings.Contains(got.LastError, "s3cret-backup-token") || !strings.Contains(got.LastError, "[redacted]") || !strings.Contains(got.LastError, "unsquashfs failed") {
+		t.Fatalf("error %q", got.LastError)
+	}
+	got.NextRun = 0
+	buf, err := encodeBackup(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CAS(ctx, backup.Key("a/alice"), buf, rev); err != nil {
+		t.Fatal(err)
+	}
+	ag.backupRun = &fakeHpack{}
+	ag.backupPass(ctx)
+	raw, _, err = st.Get(ctx, backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = decodeBackup(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastError != "" || !strings.HasPrefix(got.Base, "full-") {
+		t.Fatalf("state %+v", got)
+	}
+}
+
 func TestBackupLeavesALiveOwnersTreeAlone(t *testing.T) {
 	fs := fsys.NewMem()
 	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
@@ -106,6 +169,16 @@ func TestBackupLeavesALiveOwnersTreeAlone(t *testing.T) {
 	if len(run.argv) != 0 {
 		t.Fatalf("ran %v", run.argv)
 	}
+}
+
+type failHpack struct {
+	calls int
+	err   error
+}
+
+func (f *failHpack) Run(context.Context, []string) error {
+	f.calls++
+	return f.err
 }
 
 type fakeHpack struct {
