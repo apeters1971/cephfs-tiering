@@ -179,6 +179,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		st.Started = 0
 		st.Progress = ""
 		st.NextRun = time.Now().Add(interval).UnixNano()
+		a.fillImages(ctx, req.Prefix, &st, true)
 		err = a.putTree(ctx, key, st, &rev)
 		mu.Unlock()
 		if err != nil {
@@ -205,7 +206,7 @@ func (a *Agent) backupTree(ctx context.Context, tree string) {
 		case pending:
 			a.noteBackup("merge", st.BaseBytes)
 		default:
-			a.noteBackup("incremental", st.IncrBytes)
+			a.noteBackup("incremental", backup.IncrementalSize(st))
 		}
 		a.log.Info("backup", "path", rel, "base", st.Base, "incremental", st.Incr)
 		return
@@ -268,7 +269,51 @@ func (a *Agent) measureTree(ctx context.Context, st *backup.State, tree, rel str
 	if a.fillFiles(ctx, prefix, st.Incr, &st.IncrFiles, &st.IncrSquash, &st.IncrZipFiles) {
 		changed = true
 	}
+	if a.fillImages(ctx, prefix, st, false) {
+		changed = true
+	}
 	return changed
+}
+
+// fillImages records the SquashFS file size. force replaces a size already
+// stored, which a fresh archive needs. A later pass fills a zero left by an
+// archive written before this field existed.
+func (a *Agent) fillImages(ctx context.Context, prefix string, st *backup.State, force bool) bool {
+	changed := false
+	if n, ok := a.imageSize(ctx, prefix, st.Base, st.BaseImage, force); ok {
+		st.BaseImage = n
+		changed = true
+	}
+	if n, ok := a.imageSize(ctx, prefix, st.Incr, st.IncrImage, force); ok {
+		st.IncrImage = n
+		changed = true
+	}
+	return changed
+}
+
+func (a *Agent) imageSize(ctx context.Context, prefix, name string, current int64, force bool) (int64, bool) {
+	if name == "" || (!force && current > 0) {
+		return 0, false
+	}
+	n, ok := a.imageBytes(ctx, prefix, name)
+	if !ok || n == current {
+		return 0, false
+	}
+	return n, true
+}
+
+func (a *Agent) imageBytes(ctx context.Context, prefix, name string) (int64, bool) {
+	if strings.HasPrefix(prefix, "root://") {
+		for _, file := range []string{"archive.sqsh", "namespace.sqsh"} {
+			st, err := a.xrdfs.Stat(ctx, backup.JoinRoot(backup.JoinRoot(prefix, name), file))
+			if err != nil || st.IsDir || st.Size <= 0 {
+				continue
+			}
+			return st.Size, true
+		}
+		return 0, false
+	}
+	return backup.LocalImage(prefix, name)
 }
 
 func (a *Agent) fillFiles(ctx context.Context, prefix, name string, files, squash, zip *int64) bool {

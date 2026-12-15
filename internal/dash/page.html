@@ -913,9 +913,9 @@
           <div class="kpi-sub" id="full-n">uncompressed ZIP payload</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Incremental payload</div>
+          <div class="kpi-label">Incremental size</div>
           <div class="kpi-val" id="incr-bytes">–</div>
-          <div class="kpi-sub" id="incr-n">uncompressed, kept beside the full</div>
+          <div class="kpi-sub" id="incr-n">SquashFS image and ZIP payload</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Files</div>
@@ -1739,7 +1739,7 @@ function paintBackup(s) {
   document.getElementById("full-bytes").textContent = bytes(b.full_bytes);
   document.getElementById("full-n").textContent = fmt.format(b.full || 0) + " uncompressed ZIP payloads";
   document.getElementById("incr-bytes").textContent = bytes(b.incremental_bytes);
-  document.getElementById("incr-n").textContent = fmt.format(b.incremental || 0) + " uncompressed";
+  document.getElementById("incr-n").textContent = fmt.format(b.incremental || 0) + " SquashFS image and ZIP payload";
   const squashN = b.squash_files || 0;
   const zipN = b.zip_files || 0;
   const fileN = b.files || (squashN + zipN);

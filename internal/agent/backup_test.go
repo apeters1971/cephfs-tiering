@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -684,6 +685,61 @@ func TestIdleTreeRecordsTheCephSizeAndCompressedBytes(t *testing.T) {
 	}
 }
 
+func TestIdleIncrementalRecordsTheSquashfsImage(t *testing.T) {
+	fs := fsys.NewMem()
+	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
+		fs.Mkdir(dir)
+	}
+	archive := t.TempDir()
+	incr := "incr-2026-12-15_12-00-00"
+	dir := filepath.Join(archive, "a", "alice", incr)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"sizes":{"uncompressed_bytes":0,"compressed_bytes":0},"files":{"inlined":12}}`)
+	if err := os.WriteFile(filepath.Join(dir, "archive.json"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "archive.sqsh"), bytes.Repeat([]byte("x"), 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeID: "gw-1", Mount: "/mnt", ColdPool: "cold",
+		TempDir: "/mnt/.tiering/tmp", HoldDir: "/mnt/.tiering/hold",
+		Backup: config.BackupConfig{
+			Enabled: true, Level: 2, Interval: config.Duration(24 * time.Hour),
+			FullRatio: 0.5, MaxTasks: 1, Bin: "hpack", MergeBin: "hmerge",
+			ArchiveDir: archive, ZipPrefix: "root://eos:1094//tape/hpack",
+		},
+	}
+	st := memstore.New()
+	raw, err := encodeBackup(backup.State{
+		Path: "/mnt/a/alice", Base: "full-2026-12-11_14-32-44",
+		Incr: incr, IncrBytes: 0,
+		NextRun: time.Now().Add(time.Hour).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), backup.Key("a/alice"), raw); err != nil {
+		t.Fatal(err)
+	}
+	ag := New(cfg, st, fs, nil, nil, nil)
+	ag.backupRun = &fakeHpack{}
+	ag.backupPass(context.Background())
+	gotRaw, _, err := st.Get(context.Background(), backup.Key("a/alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeBackup(gotRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.IncrBytes != 0 || got.IncrImage != 4096 || backup.IncrementalSize(got) != 4096 {
+		t.Fatalf("state %+v", got)
+	}
+}
+
 func TestBackupFailureIsCounted(t *testing.T) {
 	fs := fsys.NewMem()
 	for _, dir := range []string{"/mnt", "/mnt/a", "/mnt/a/alice"} {
@@ -816,7 +872,10 @@ func (f *fakeHpack) Run(_ context.Context, argv []string) ([]byte, error) {
 		n = 80
 	}
 	body := []byte(`{"sizes":{"uncompressed_bytes":` + strconv.FormatInt(n, 10) + `}}`)
-	return body, os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644)
+	if err := os.WriteFile(filepath.Join(dir, name, "archive.json"), body, 0o644); err != nil {
+		return nil, err
+	}
+	return body, os.WriteFile(filepath.Join(dir, name, "archive.sqsh"), bytes.Repeat([]byte("x"), int(n)), 0o644)
 }
 
 func hasArg(argv []string, want string) bool {

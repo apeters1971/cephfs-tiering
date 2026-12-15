@@ -147,7 +147,7 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	raw, _ := json.Marshal(backup.State{
 		Path: "/home/a", Owner: "gw-1", Base: "full-1", BaseBytes: 1000, BaseCompressed: 250,
 		BaseFiles: 10, BaseSquash: 7, BaseZipFiles: 3,
-		Incr: "incr-1", IncrBytes: 400, IncrCompressed: 40, TreeBytes: 5000,
+		Incr: "incr-1", IncrBytes: 400, IncrCompressed: 40, IncrImage: 50, TreeBytes: 5000,
 		IncrFiles: 4, IncrSquash: 1, IncrZipFiles: 3,
 		BusyUntil: time.Now().Add(time.Minute).UnixNano(),
 		Started:   started, Progress: "Squashfs: 12.5% 100/800 files",
@@ -190,7 +190,7 @@ func TestSnapshotCountsRecords(t *testing.T) {
 	if len(view.Tiering.Errors) != 1 || view.Tiering.Errors[0].Path != "/d" || view.Tiering.Errors[0].Error != "pool full" {
 		t.Fatalf("tier errors %+v", view.Tiering.Errors)
 	}
-	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 400 || view.Backup.TreeBytes != 5000 || view.Backup.BackupBytes != 290 {
+	if view.Backup.Trees != 1 || view.Backup.Running != 1 || view.Backup.FullBytes != 1000 || view.Backup.IncrBytes != 450 || view.Backup.TreeBytes != 5000 || view.Backup.BackupBytes != 290 {
 		t.Fatalf("backup %+v", view.Backup)
 	}
 	if view.Backup.Files != 14 || view.Backup.SquashFiles != 8 || view.Backup.ZipFiles != 6 {
@@ -361,7 +361,7 @@ func TestStartServesThePage(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	body, _ := io.ReadAll(res.Body)
-	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") || !strings.Contains(string(body), "Outstanding full") || !strings.Contains(string(body), "Failed backups") {
+	if !strings.Contains(string(body), "Queued") || !strings.Contains(string(body), "hot → warm") || !strings.Contains(string(body), "Configuration") || !strings.Contains(string(body), "Outstanding full") || !strings.Contains(string(body), "Failed backups") || !strings.Contains(string(body), "Incremental size") {
 		t.Fatalf("page %s", body)
 	}
 	if !strings.Contains(string(body), `id="tier-toggle"`) || !strings.Contains(string(body), `id="backup-toggle"`) {

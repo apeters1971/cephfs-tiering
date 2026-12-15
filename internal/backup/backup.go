@@ -44,6 +44,10 @@ type State struct {
 	Incr           string `json:"incr,omitempty"`
 	IncrBytes      int64  `json:"incr_bytes,omitempty"`
 	IncrCompressed int64  `json:"incr_compressed,omitempty"`
+	// BaseImage and IncrImage are the bytes of archive.sqsh (or namespace.sqsh).
+	// Files below min_size are inlined there and add nothing to the ZIP payload.
+	BaseImage int64 `json:"base_image,omitempty"`
+	IncrImage int64 `json:"incr_image,omitempty"`
 	// TreeBytes is ceph.dir.rbytes of the source directory.
 	TreeBytes int64 `json:"tree_bytes,omitempty"`
 	// File counts from archive.json. Files is total_regular. Squash is
@@ -329,10 +333,12 @@ func full(ctx context.Context, run Runner, st State, req Request) (State, []stri
 	st.Base = name
 	st.BaseBytes = sz.Uncompressed
 	st.BaseCompressed = recordedCompressed(sz)
+	st.BaseImage = 0
 	applyBaseFiles(&st, sz)
 	st.Incr = ""
 	st.IncrBytes = 0
 	st.IncrCompressed = 0
+	st.IncrImage = 0
 	st.IncrFiles = 0
 	st.IncrSquash = 0
 	st.IncrZipFiles = 0
@@ -354,6 +360,7 @@ func incremental(ctx context.Context, run Runner, st State, req Request) (State,
 	st.Incr = name
 	st.IncrBytes = sz.Uncompressed
 	st.IncrCompressed = recordedCompressed(sz)
+	st.IncrImage = 0
 	st.IncrFiles = recordedCount(sz.HasFiles, sz.Files)
 	st.IncrSquash = recordedCount(sz.HasSquash, sz.Squash)
 	st.IncrZipFiles = recordedCount(sz.HasZipFiles, sz.ZipFiles)
@@ -402,12 +409,14 @@ func merge(ctx context.Context, run Runner, st State, req Request) (State, []str
 	st.Base = name
 	st.BaseBytes = uncompressed
 	st.BaseCompressed = compressed
+	st.BaseImage = 0
 	st.BaseFiles = files
 	st.BaseSquash = squash
 	st.BaseZipFiles = zipFiles
 	st.Incr = ""
 	st.IncrBytes = 0
 	st.IncrCompressed = 0
+	st.IncrImage = 0
 	st.IncrFiles = 0
 	st.IncrSquash = 0
 	st.IncrZipFiles = 0
@@ -631,4 +640,26 @@ func positive(n int64) int64 {
 		return n
 	}
 	return 0
+}
+
+// IncrementalSize is the ZIP payload plus the SquashFS image. Files below
+// min_size are stored in that image and leave the ZIP payload at zero.
+func IncrementalSize(st State) int64 {
+	return positive(st.IncrBytes) + positive(st.IncrImage)
+}
+
+// LocalImage is the size of the SquashFS file in a filesystem archive
+// directory. A root:// or s3:// prefix has no local file.
+func LocalImage(prefix, name string) (int64, bool) {
+	if name == "" || Remote(prefix) {
+		return 0, false
+	}
+	for _, file := range []string{"archive.sqsh", "namespace.sqsh"} {
+		info, err := os.Stat(filepath.Join(prefix, name, file))
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		return info.Size(), true
+	}
+	return 0, false
 }

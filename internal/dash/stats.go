@@ -305,7 +305,7 @@ func Snapshot(ctx context.Context, node string, st store.Store) (View, error) {
 		}
 		if st.Incr != "" {
 			view.Backup.Incr++
-			view.Backup.IncrBytes += st.IncrBytes
+			view.Backup.IncrBytes += backup.IncrementalSize(st)
 		}
 		if st.TreeBytes > 0 {
 			view.Backup.TreeBytes += st.TreeBytes

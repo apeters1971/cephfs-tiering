@@ -376,6 +376,33 @@ func archiveOf(argv []string) (name, dir string) {
 	return argv[3], argv[2]
 }
 
+func TestLocalImageIsTheSquashfsFile(t *testing.T) {
+	dir := t.TempDir()
+	name := "incr-2026-12-15_12-00-00"
+	archive := filepath.Join(dir, name)
+	if err := os.MkdirAll(archive, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := LocalImage(dir, name); ok || n != 0 {
+		t.Fatalf("missing image %d %v", n, ok)
+	}
+	body := bytes.Repeat([]byte("x"), 4096)
+	if err := os.WriteFile(filepath.Join(archive, "archive.sqsh"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n, ok := LocalImage(dir, name)
+	if !ok || n != 4096 {
+		t.Fatalf("image %d %v", n, ok)
+	}
+	if _, ok := LocalImage("root://eos.example.org//eos/meta", name); ok {
+		t.Fatal("remote prefix has no local image")
+	}
+	st := State{Incr: name, IncrBytes: 0, IncrImage: n}
+	if IncrementalSize(st) != 4096 {
+		t.Fatalf("size %d", IncrementalSize(st))
+	}
+}
+
 func contains(argv []string, want string) bool {
 	for _, a := range argv {
 		if a == want {
